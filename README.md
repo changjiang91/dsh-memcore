@@ -26,7 +26,8 @@
 
 | 注入段 | 名字 | 默认顺序 | 作用 | 开关 |
 |---|---|---|---|---|
-| 长期底色 | `memory:core` | 300 | **人设卡 `soul:<卡名>` + 主人档案**（没有卡才退回 self/owner 摘要），再带高重要度事实、近期事件、最近日记 | `injectCore` |
+| 人设 | `memory:persona` | 299 | 整张人设卡 `soul:<卡名>`（不截断，3000 字也完整）+ 主人档案 500 字；没有卡才退回 self/owner 摘要 | `injectCore` |
+| 长期底色 | `memory:core` | 300 | 高重要度事实 + 近期事件 + 最近日记 | `injectCore` |
 | 按话召回 | `memory:recall` | 301 | 拿当前这句话去库里打分召回旧事，只在对题时引用 | `injectRecall` |
 | 主动提一句 | `memory:nudge` | 302 | 召回里重要度 ≥0.85 的，允许模型顺口提一句；接不上就不提 | `injectNudge` |
 | 今天的小事 | `memory:todo` | 303 | 到点没写日记/没蒸馏时，轻轻提醒模型去做（详见第 5 节） | `injectTodo` |

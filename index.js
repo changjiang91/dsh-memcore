@@ -281,21 +281,7 @@ export function apply(ctx, rawConfig) {
       if (!cfg.enabled || !cfg.injectCore) return ''
       const parts = []
 
-      // 人设以库里的 soul:<卡名> 为准（从 patch 汇入的整张卡）；没有才退回 self/owner 摘要。
-      // self 里那句“有人骂直接骂回去”和卡里“从不说伤人的话”是冲突的，所以有卡时不再注入 self。
-      const personaRows = store.allPersona(8)
-      const souls = personaRows.filter((p) => String(p.key).startsWith('soul:'))
-      const others = personaRows.filter((p) => !String(p.key).startsWith('soul:'))
-      if (souls.length) {
-        parts.push(`【人设】\n${clipAtLine(souls[0].value, 1500)}`)
-        const owner = others.find((p) => p.key === 'owner')
-        if (owner) parts.push(`【主人档案】\n${clipAtLine(owner.value, 500)}`)
-      } else if (others.length) {
-        const lines = others
-          .map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`)
-          .join('\n')
-        parts.push(`【人格底色】\n${lines}`)
-      }
+      // 人设由 memory:persona 单独注入（整张卡 3000 字，放这里会被 coreChars 截断）
 
       const important = store.important(cfg.importantLimit, cfg.importantMin)
       if (important.length) {
@@ -323,6 +309,27 @@ export function apply(ctx, rawConfig) {
       return `【记忆 · 长期内核】\n${body}\n（这些是背景，不必逐条复述；与当前话题无关就忽略。）`
     } catch (error) {
       warn(`组装长期记忆失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
+  // ---------------------------------------------------------------- 注入零：人设（整张卡，不截断）
+  const buildPersona = () => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectCore) return ''
+      const rows = store.allPersona(8)
+      const souls = rows.filter((p) => String(p.key).startsWith('soul:'))
+      const others = rows.filter((p) => !String(p.key).startsWith('soul:'))
+      if (souls.length) {
+        const head = `【人设】\n${souls[0].value}`
+        const owner = others.find((p) => p.key === 'owner')
+        return owner ? `${head}\n\n【主人档案】\n${clipAtLine(owner.value, 500)}` : head
+      }
+      if (!others.length) return ''
+      return `【人格底色】\n${others.map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`).join('\n')}`
+    } catch (error) {
+      warn(`人设组装失败：${error?.message ?? error}`)
       return ''
     }
   }
@@ -434,6 +441,17 @@ export function apply(ctx, rawConfig) {
       return ''
     }
   }
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:persona',
+        order: 299,
+        interpolate: false,
+        text: buildPersona,
+      }),
+    'memory-core: persona section',
+  )
 
   ctx.effect(
     () =>
