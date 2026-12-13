@@ -146,9 +146,9 @@ export function apply(ctx, rawConfig) {
   // 启动时把还留在 md 里的记忆（soul-md / .memory / 鲸的两本日记）增量收进库，重复不会长第二份
   try {
     const ingested = ingestExternal(store)
-    if (ingested.facts || ingested.diary || ingested.persona) {
+    if (ingested.facts || ingested.diary || ingested.persona || ingested.personaCards) {
       ctx.logger?.info?.(
-        `[memory-core] 外部记忆汇入：事实 +${ingested.facts}，日记 +${ingested.diary}，人格 +${ingested.persona}`,
+        `[memory-core] 外部记忆汇入：事实 +${ingested.facts}，日记 +${ingested.diary}，人格 +${ingested.persona}，人设卡 +${ingested.personaCards}`,
       )
     }
   } catch (error) {
@@ -254,7 +254,8 @@ export function apply(ctx, rawConfig) {
       if (!cfg.enabled || !cfg.injectCore) return ''
       const parts = []
 
-      const persona = store.allPersona(6)
+      // soul: 开头是人设卡的存档副本，soul-md 自己会注入，这里不重复塞进上下文
+      const persona = store.allPersona(8).filter((p) => !String(p.key).startsWith('soul:'))
       if (persona.length) {
         const lines = persona
           .map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`)
@@ -1187,7 +1188,7 @@ export function apply(ctx, rawConfig) {
             ok: true,
             ...report,
             stats: store.stats(),
-            text: `汇入完成：事实 +${report.facts}（重复 ${report.factsDup}），日记 +${report.diary}（重复 ${report.diaryDup}），人格 +${report.persona}`,
+            text: `汇入完成：事实 +${report.facts}（重复 ${report.factsDup}），日记 +${report.diary}（重复 ${report.diaryDup}），人格 +${report.persona}，人设卡 +${report.personaCards}`,
           })
         } catch (error) {
           return reply(res, 500, { error: error?.message ?? String(error) })
