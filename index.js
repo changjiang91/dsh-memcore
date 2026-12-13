@@ -1,0 +1,1106 @@
+/**
+ * dsh-memory-core —— 统一记忆内核（DSH 插件）
+ * ============================================================================
+ * 一张 SQLite 表装下：事实 / 日记 / 人格；一个注入器按预算拼上下文；
+ * 一组工具让模型自己记、自己查、自己删、自己整理。
+ *
+ * 设计取舍（相对被合并的几个插件）：
+ *   - 存储只有一份：memory.db + 导出的 memory.md，不再散落多个 md/json；
+ *   - 注入只有两段：memory:core（长期底色，order 300）、memory:recall（按当前消息召回，order 301）；
+ *   - 去重靠内容哈希，重复写不会变胖；
+ *   - 任何异常都静默降级，绝不打断正常对话。
+ * ============================================================================
+ */
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+import { readFileSync, writeFileSync, statSync } from 'node:fs'
+import { MemoryStore } from './lib/db.js'
+import { MemeBook } from './lib/memes.js'
+import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
+import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
+import { clip, dayOf } from './lib/text.js'
+
+export const name = 'dsh-memcore'
+export const inject = ['systemPrompt', 'tools']
+
+const DEFAULTS = {
+  enabled: true,
+  dataDir: '',
+  injectCore: true,
+  injectRecall: true,
+  injectNudge: true,
+  tools: true,
+  autoCapture: true, // 用户说“记住…”时自动落一条
+  coreChars: 2200,
+  recallChars: 1100,
+  nudgeChars: 420,
+  coreOrder: 300,
+  recallOrder: 301,
+  nudgeOrder: 302,
+  importantMin: 0.7,
+  importantLimit: 6,
+  recentDays: 45,
+  recentLimit: 8,
+  diaryLimit: 2,
+  recallLimit: 5,
+  cacheMs: 20000, // 同一句话 20 秒内不重复算分
+  memes: true,
+  memesSource: '',
+  jobs: {
+    enabled: true,
+    diaryAt: '23:50',
+    distillAt: '04:10',
+    snowlumaLogDir: '',
+    timeoutMs: 240000,
+  },
+}
+
+/** 按行边界截断，避免人格底色被切在半句话上 */
+function clipAtLine(text, limit) {
+  const s = String(text || '')
+  if (s.length <= limit) return s
+  const cut = s.slice(0, limit)
+  const at = cut.lastIndexOf('\n')
+  return (at > limit * 0.6 ? cut.slice(0, at) : cut) + '…'
+}
+
+function mergeConfig(raw) {
+  const cfg = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) }
+  const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+  cfg.dataDir = String(cfg.dataDir || '').trim() || join(home, 'memory-core')
+  cfg.jobs = { ...DEFAULTS.jobs, ...(cfg.jobs && typeof cfg.jobs === 'object' ? cfg.jobs : {}) }
+  if (!cfg.jobs.snowlumaLogDir) {
+    cfg.jobs.snowlumaLogDir = join(process.env.USERPROFILE || homedir(), 'SnowLuma', 'app', 'logs')
+  }
+  for (const k of ['coreChars', 'recallChars', 'nudgeChars', 'importantLimit', 'recentLimit', 'diaryLimit', 'recallLimit', 'cacheMs']) {
+    cfg[k] = Math.max(1, Number(cfg[k]) || DEFAULTS[k])
+  }
+  cfg.importantMin = Math.max(0, Math.min(1, Number(cfg.importantMin) || DEFAULTS.importantMin))
+  return cfg
+}
+
+/** 热配置：<dataDir>/config.json 里写的键覆盖 patch 默认值，改完不用重启。 */
+function loadConfig(raw) {
+  const base = mergeConfig(raw)
+  const file = join(base.dataDir, 'config.json')
+  try {
+    const st = statSync(file)
+    if (st.size > 0 && Date.now() - st.mtimeMs < 60000 && loadConfig._cache?.mtime === st.mtimeMs) {
+      return loadConfig._cache.cfg
+    }
+    const extra = JSON.parse(readFileSync(file, 'utf8'))
+    const cfg = mergeConfig({ ...(raw || {}), ...(extra && typeof extra === 'object' ? extra : {}) })
+    loadConfig._cache = { mtime: st.mtimeMs, cfg }
+    return cfg
+  } catch {
+    return base
+  }
+}
+
+function sessionIdOf(session) {
+  if (!session) return ''
+  if (typeof session === 'string') return session
+  return String(session.id ?? session.sessionId ?? '')
+}
+
+function extractText(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter((b) => b && typeof b === 'object' && b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text)
+    .join('\n')
+}
+
+const MEMORY_TRIGGER = /(记住|记一下|记下|别忘了|以后都|以后要|长期记住|帮我记住)/
+
+export function apply(ctx, rawConfig) {
+  let cfg = loadConfig(rawConfig)
+  const reload = () => {
+    cfg = loadConfig(rawConfig)
+    return cfg
+  }
+  const warn = (msg) => {
+    try {
+      ctx.logger?.warn?.(`[memory-core] ${msg}`)
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  let store
+  try {
+    store = new MemoryStore(cfg.dataDir)
+  } catch (error) {
+    warn(`打开记忆库失败，插件降级为空转：${error?.message ?? error}`)
+    return
+  }
+  ctx.logger?.info?.(`[memory-core] 就绪：${store.file}`)
+
+  /** 梗词典（合并自 dsh-memewiki），库复制到自己目录，读不动原包 */
+  let memes = null
+  if (cfg.memes) {
+    try {
+      const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+      const source =
+        String(cfg.memesSource || '').trim() ||
+        join(home, 'profiles', 'desktop', 'node_modules', 'dsh-memewiki', 'data', 'memes.db')
+      memes = new MemeBook(cfg.dataDir, source)
+      ctx.logger?.info?.(`[memory-core] 梗词典：${memes.ok ? `${memes.count()} 条` : '缺失（没找到 memes.db）'}`)
+    } catch (error) {
+      warn(`梗词典不可用：${error?.message ?? error}`)
+    }
+  }
+
+  /** sessionId -> 当前一轮的用户原话，召回要用 */
+  const queryOf = new Map()
+  const setQuery = (sid, text) => {
+    if (!sid) return
+    queryOf.delete(sid)
+    queryOf.set(sid, text)
+    if (queryOf.size > 300) {
+      for (const key of queryOf.keys()) {
+        if (queryOf.size <= 150) break
+        queryOf.delete(key)
+      }
+    }
+  }
+
+  /** 本轮召回缓存：同一句 20 秒内只算一次分 */
+  const recallCache = new Map()
+  const cachedRecall = (sid, query) => {
+    const key = `${sid}|${query}`
+    const hit = recallCache.get(key)
+    if (hit && Date.now() - hit.at < cfg.cacheMs) return hit.rows
+    const rows = store.recall(query, cfg.recallLimit)
+    recallCache.set(key, { at: Date.now(), rows })
+    if (recallCache.size > 200) {
+      for (const k of recallCache.keys()) {
+        if (recallCache.size <= 100) break
+        recallCache.delete(k)
+      }
+    }
+    return rows
+  }
+
+  /** 记住这段会话的开关（/memory off 之后既不注入也不自动记） */
+  const gatedOff = new Set()
+
+  // ---------------------------------------------------------------- 收消息：记查询、必要时自动落一条
+  ctx.on('agent/inbox/claimed', ({ agent, message } = {}) => {
+    try {
+      if (!cfg.enabled) return
+      if (message?.role && message.role !== 'user') return
+      if (message?.source?.kind && message.source.kind !== 'user' && !String(message.source.kind).includes('onebot')) return
+      const text = extractText(message?.content).trim()
+      if (!text) return
+      const sid = sessionIdOf(agent?.session)
+      setQuery(sid, text.slice(0, 1200))
+      if (sid && gatedOff.has(sid)) return
+
+      if (!cfg.autoCapture) return
+      const hit = text.match(MEMORY_TRIGGER)
+      if (!hit) return
+      const cleaned = text
+        .replace(/^.*?(记住|记一下|记下|别忘了|以后都|以后要|长期记住|帮我记住)[:：,，\s]*/s, '')
+        .trim()
+        .slice(0, 500)
+      if (cleaned.length < 4) return
+      const res = store.addFact({
+        text: cleaned,
+        kind: 'rule',
+        tags: 'auto,用户要求',
+        subject: '主人',
+        source: 'auto:trigger',
+        importance: 0.85,
+      })
+      if (res.ok) ctx.logger?.info?.(`[memory-core] 自动记住一条 ${res.id}`)
+    } catch (error) {
+      warn(`收消息处理失败：${error?.message ?? error}`)
+    }
+  })
+
+  ctx.on('session/disposed', (session) => {
+    try {
+      const sid = sessionIdOf(session)
+      if (sid) queryOf.delete(sid)
+    } catch {
+      /* 忽略 */
+    }
+  })
+
+  // ---------------------------------------------------------------- 注入一：长期底色
+  const buildCore = () => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectCore) return ''
+      const parts = []
+
+      const persona = store.allPersona(6)
+      if (persona.length) {
+        const lines = persona
+          .map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`)
+          .join('\n')
+        parts.push(`【人格底色】\n${lines}`)
+      }
+
+      const important = store.important(cfg.importantLimit, cfg.importantMin)
+      if (important.length) {
+        const lines = important
+          .map((f) => `- [${dayOf(f.ts)}] ${clip(f.text, 130)}`)
+          .join('\n')
+        parts.push(`【确定的事实 · 高重要度】\n${lines}`)
+      }
+
+      const recent = store.recent(cfg.recentLimit, cfg.recentDays)
+      const recentLines = recent
+        .filter((f) => !important.some((i) => i.id === f.id))
+        .map((f) => `- [${dayOf(f.ts)}] ${clip(f.text, 80)}`)
+        .join('\n')
+      if (recentLines) parts.push(`【近期记得的事】\n${recentLines}`)
+
+      const diary = store.recentDiary(cfg.diaryLimit)
+      if (diary.length) {
+        const lines = diary.map((d) => `- ${d.day}：${clip(d.text, 110)}`).join('\n')
+        parts.push(`【最近日记】\n${lines}`)
+      }
+
+      if (!parts.length) return ''
+      const body = clip(parts.join('\n\n'), cfg.coreChars)
+      return `【记忆 · 长期内核】\n${body}\n（这些是背景，不必逐条复述；与当前话题无关就忽略。）`
+    } catch (error) {
+      warn(`组装长期记忆失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
+  // ---------------------------------------------------------------- 注入二：按当前消息召回
+  const buildRecall = (context) => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectRecall) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      if (sid && gatedOff.has(sid)) return ''
+      const query = (sid && queryOf.get(sid)) || ''
+      if (!query) return ''
+      const rows = cachedRecall(sid, query)
+      if (!rows.length) return ''
+      const lines = rows.map((f) => `- [${dayOf(f.ts)}] ${clip(f.text, 220)}`).join('\n')
+      return `【记忆 · 和这句话有关的旧事】\n${clip(lines, cfg.recallChars)}\n（只在对题时引用，别硬套。）`
+    } catch (error) {
+      warn(`召回失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
+  // ---------------------------------------------------------------- 注入三：可以主动提一句
+  const buildNudge = (context) => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectNudge) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      if (sid && gatedOff.has(sid)) return ''
+      const query = (sid && queryOf.get(sid)) || ''
+      if (!query) return ''
+      const rows = cachedRecall(sid, query).filter((f) => Number(f.importance) >= 0.85)
+      if (!rows.length) return ''
+      const lines = rows
+        .slice(0, 2)
+        .map((f) => `- [${dayOf(f.ts)}] ${clip(f.text, 110)}`)
+        .join('\n')
+      return `【可以主动提一句】\n${clip(lines, cfg.nudgeChars)}\n（如果和当前话题真的对得上，开头顺带提一句；接不上就别提，别硬凑。）`
+    } catch (error) {
+      warn(`主动提醒组装失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:core',
+        order: cfg.coreOrder,
+        interpolate: false,
+        text: buildCore,
+      }),
+    'memory-core: core section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:recall',
+        order: cfg.recallOrder,
+        interpolate: false,
+        text: buildRecall,
+      }),
+    'memory-core: recall section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:nudge',
+        order: cfg.nudgeOrder,
+        interpolate: false,
+        text: buildNudge,
+      }),
+    'memory-core: nudge section',
+  )
+
+  // ---------------------------------------------------------------- 工具
+  const TEXT_OUT = {
+    schema: { type: 'object', properties: { text: { type: 'string' } }, additionalProperties: false },
+    render: (_args, value) => [{ type: 'text', text: String(value?.text ?? '') }],
+  }
+
+  const reg = (tool, label) => {
+    try {
+      return ctx.tools.register(tool)
+    } catch (error) {
+      warn(`${label} 注册失败：${error?.message ?? error}`)
+      return () => {}
+    }
+  }
+
+  if (cfg.tools) {
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_remember',
+          description:
+            '把值得长期记住的事写进记忆库。适合：主人的偏好、明确要求、重要决定、约定、反复出现的事实。不要记闲聊、临时状态、一次性任务细节。',
+          parameters: {
+            type: 'object',
+            properties: {
+              text: { type: 'string', description: '要记住的内容，一句话说清，别带“用户说”这类前缀' },
+              kind: { type: 'string', enum: ['fact', 'pref', 'rule', 'event'], description: '类型：事实/偏好/规矩/事件' },
+              tags: { type: 'string', description: '逗号分隔的标签，便于以后查找' },
+              subject: { type: 'string', description: '关于谁或哪个项目，例如 主人 / 本鱼 / dsh' },
+              importance: { type: 'number', description: '重要度 0~1，默认 0.6', minimum: 0, maximum: 1 },
+            },
+            required: ['text'],
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              if (!cfg.enabled) return { text: '记忆已关闭' }
+              const res = store.addFact({
+                text: args?.text,
+                kind: String(args?.kind || 'fact'),
+                tags: String(args?.tags || ''),
+                subject: String(args?.subject || ''),
+                source: 'tool',
+                importance: Number(args?.importance ?? 0.6),
+              })
+              if (res.dup) return { text: `已经有了，没重复记（id=${res.id}）` }
+              if (!res.ok) return { text: `没记上：${res.reason || '未知原因'}` }
+              return { text: `记住了一条（id=${res.id}）` }
+            } catch (error) {
+              return { text: `写入失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_remember',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: remember tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_recall',
+          description: '按关键词查记忆库。想知道“以前有没有提过某件事”时用，别每轮都调。',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: '关键词或一句话' },
+              limit: { type: 'number', description: '最多返回几条，默认 6' },
+            },
+            required: ['query'],
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const rows = store.recall(String(args?.query || ''), Math.min(20, Number(args?.limit) || 6))
+              if (!rows.length) return { text: '没查到相关记忆' }
+              const out = rows
+                .map((f) => `[${dayOf(f.ts)}|${f.kind}|${Number(f.importance).toFixed(2)}|${f.id}] ${f.text}`)
+                .join('\n')
+              return { text: out }
+            } catch (error) {
+              return { text: `查询失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_recall',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: recall tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_forget',
+          description: '删掉记错、过时、或主人明确要求删除的记忆。三种定位方式任选其一：id / 原文 text / 标签 tag。',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: '记忆 id' },
+              text: { type: 'string', description: '原文（包含即可）' },
+              tag: { type: 'string', description: '按标签批量删' },
+            },
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const n = store.forget({
+                id: args?.id,
+                text: args?.text,
+                tag: args?.tag,
+              })
+              return { text: n ? `删掉 ${n} 条` : '没找到要删的' }
+            } catch (error) {
+              return { text: `删除失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_forget',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: forget tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_consolidate',
+          description: '整理记忆：导出一份人看的 markdown，并返回统计。需要“看看都记了什么”“导出来”时用。',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: TEXT_OUT,
+          execute: async () => {
+            try {
+              const s = store.stats()
+              const file = store.exportMarkdown()
+              return { text: `事实 ${s.facts} 条、日记 ${s.diary} 条、人格 ${s.persona} 条\n已导出：${file}` }
+            } catch (error) {
+              return { text: `整理失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_consolidate',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: consolidate tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_diary',
+          description: '写一条日记（按天记，写当时的细节和心情，不是汇报）。一天最多几条。',
+          parameters: {
+            type: 'object',
+            properties: {
+              text: { type: 'string', description: '日记正文，300 字以内' },
+              day: { type: 'string', description: 'YYYY-MM-DD，默认今天' },
+            },
+            required: ['text'],
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const res = store.addDiary({ text: args?.text, day: String(args?.day || dayOf()) })
+              return { text: res.ok ? '日记写好了' : `没写：${res.reason}` }
+            } catch (error) {
+              return { text: `写日记失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_diary',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: diary tool')
+
+    // ---- 报表类（合并 insights / timeline / growth / checkup / graph）
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_insights',
+          description: '记忆库体检 + 洞察：多少条、近两周增长、哪些标签多、哪些被召回最多、有没有该补的东西。',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: TEXT_OUT,
+          execute: async () => {
+            try {
+              return {
+                text: `${insights(store, memes)}\n\n【体检】\n${checkup(store, { dataDir: cfg.dataDir, memes, jobs: cfg.jobs })}`,
+              }
+            } catch (error) {
+              return { text: `体检失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_insights',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: insights tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_timeline',
+          description: '按时间倒序看记忆和日记。想回顾“最近都发生了什么”时用。',
+          parameters: {
+            type: 'object',
+            properties: { limit: { type: 'number', description: '最多几条，默认 20' } },
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const n = Math.min(60, Number(args?.limit) || 20)
+              return { text: `${timeline(store, n)}\n\n【成长】\n${growth(store)}` }
+            } catch (error) {
+              return { text: `时间线失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_timeline',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: timeline tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_graph',
+          description: '生成记忆关系图（主体 × 标签）到 memory-core/graph.html，返回文件路径。',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: TEXT_OUT,
+          execute: async () => {
+            try {
+              const file = writeGraph(store, cfg.dataDir)
+              return { text: `关系图已生成：${file}` }
+            } catch (error) {
+              return { text: `生成失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_graph',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: graph tool')
+
+    // ---- 梗词典（合并 memewiki）
+    if (memes?.ok) {
+      ctx.effect(() => {
+        const dispose = reg(
+          {
+            name: 'meme_search',
+            description: '查中文网络梗词典（6792 条）：这个词/这句梗什么意思、怎么用、从哪来的。',
+            parameters: {
+              type: 'object',
+              properties: {
+                query: { type: 'string', description: '梗名或关键词' },
+                limit: { type: 'number', description: '最多几条，默认 5' },
+              },
+              required: ['query'],
+              additionalProperties: false,
+            },
+            output: TEXT_OUT,
+            execute: async (args) => {
+              try {
+                const rows = memes.search(String(args?.query || ''), Math.min(10, Number(args?.limit) || 5))
+                if (!rows.length) return { text: '词典里没查到' }
+                return {
+                  text: rows
+                    .map((r) => `【${r.title}】\n摘要：${clip(r.summary || '', 160)}\n用法：${clip(r.usage || '', 300)}`)
+                    .join('\n\n'),
+                }
+              } catch (error) {
+                return { text: `查词失败：${error?.message ?? error}` }
+              }
+            },
+          },
+          'meme_search',
+        )
+        return () => {
+          try {
+            dispose?.()
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }, 'memory-core: meme search tool')
+
+      ctx.effect(() => {
+        const dispose = reg(
+          {
+            name: 'meme_feedback',
+            description: '给梗词典留一条反馈（好用 / 不好用 / 缺什么）。',
+            parameters: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: '梗名' },
+                verdict: { type: 'string', enum: ['good', 'bad', 'missing'], description: '好用/不好用/缺条目' },
+                note: { type: 'string', description: '补充说明，可空' },
+              },
+              required: ['title', 'verdict'],
+              additionalProperties: false,
+            },
+            output: TEXT_OUT,
+            execute: async (args) => {
+              const ok = memes.feedback(args?.title, args?.verdict, args?.note)
+              return { text: ok ? '记下了' : '没记上（词典不可写）' }
+            },
+          },
+          'meme_feedback',
+        )
+        return () => {
+          try {
+            dispose?.()
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }, 'memory-core: meme feedback tool')
+    }
+
+    // ---- 定时任务手动触发（合并 persona-journal / persona-distill 的入口）
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_daily',
+          description:
+            '手动跑一次“写日记 / 蒸馏人格”。平时自动跑（23:50 日记、04:10 蒸馏），这里用于补跑或测试。',
+          parameters: {
+            type: 'object',
+            properties: {
+              job: { type: 'string', enum: ['diary', 'distill'], description: '跑哪个任务' },
+            },
+            required: ['job'],
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const job = String(args?.job || 'diary')
+              const res =
+                job === 'diary'
+                  ? await runDiaryOnce(store, cfg)
+                  : await runDistillOnce(store, cfg)
+              if (!res.lines) return { text: '没拿到可用输出（headless 没起来或模型没按格式回）' }
+              return { text: `${job === 'diary' ? '日记' : '蒸馏'}跑完，新增 ${res.added} 条` }
+            } catch (error) {
+              return { text: `任务失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_daily',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: daily job tool')
+
+    // ---- 设置（没有前端面板，改用 config.json + 这个工具代替）
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_admin',
+          description:
+            '查看或修改记忆设置（相当于旧插件的设置页）。key 支持：injectNudge / injectRecall / injectCore / jobs.enabled / coreChars / recallChars / autoCapture。value 留空表示只查看。',
+          parameters: {
+            type: 'object',
+            properties: {
+              key: { type: 'string', description: '设置项名' },
+              value: { type: 'string', description: '新值（数字或 true/false）' },
+            },
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const key = String(args?.key || '').trim()
+              const value = String(args?.value ?? '').trim()
+              const file = join(cfg.dataDir, 'config.json')
+              let current = {}
+              try {
+                current = JSON.parse(readFileSync(file, 'utf8'))
+              } catch {
+                current = {}
+              }
+              if (!key) return { text: `当前设置：\n${JSON.stringify(cfg, null, 2)}` }
+              if (!value) return { text: `${key} = ${JSON.stringify(getPath(cfg, key))}` }
+              const parsed = /^(true|false)$/i.test(value)
+                ? value.toLowerCase() === 'true'
+                : /^-?\d+(\.\d+)?$/.test(value)
+                  ? Number(value)
+                  : value
+              setPath(current, key, parsed)
+              writeFileSyncSafe(file, JSON.stringify(current, null, 2))
+              reload()
+              return { text: `已设置 ${key} = ${JSON.stringify(parsed)}（写进 ${file}，热生效）` }
+            } catch (error) {
+              return { text: `设置失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_admin',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: admin tool')
+  }
+
+  // ---------------------------------------------------------------- 会话开关命令 /memory on|off|status
+  try {
+    if (typeof ctx.inject !== 'function') throw new Error('没有 inject 服务')
+    ctx.inject(['commands'], (cmdCtx) => {
+      cmdCtx.effect(() => {
+        const dispose = cmdCtx.commands.register({
+          name: 'memory',
+          description: '这段会话要不要用长期记忆：/memory on|off|status',
+          handler: ({ agent, rawInput } = {}) => {
+            const sid = sessionIdOf(agent?.session)
+            const arg = String(rawInput || '').trim().toLowerCase()
+            if (!sid) return { text: '拿不到会话 id，改不了' }
+            if (arg.startsWith('off')) {
+              gatedOff.add(sid)
+              return { text: '这段会话不再注入、也不自动记（/memory on 恢复）' }
+            }
+            if (arg.startsWith('on')) {
+              gatedOff.delete(sid)
+              return { text: '这段会话恢复记忆' }
+            }
+            return {
+              text: `这段会话：${gatedOff.has(sid) ? '已关闭' : '正常'}\n库里：${store.stats().facts} 条事实 / ${store.stats().diary} 条日记`,
+            }
+          },
+        })
+        return () => {
+          try {
+            dispose?.()
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }, 'memory-core: command')
+    })
+  } catch (error) {
+    warn(`命令注册失败（不影响记忆）：${error?.message ?? error}`)
+  }
+
+  // ---------------------------------------------------------------- 运行时技能（合并 plugin-memory 的 skill）
+  try {
+    if (typeof ctx.skills?.register !== 'function') throw new Error('没有 skills 服务')
+    ctx.effect(() => {
+      let content = ''
+      try {
+        content = readFileSync(new URL('./skills/memory.md', import.meta.url), 'utf8')
+      } catch {
+        content = ''
+      }
+      if (!content) return () => {}
+      const dispose = ctx.skills.register({
+        name: 'memory',
+        description:
+          '长期记忆技能：按指引读写记忆库（记忆内核 / 日记 / 人格 / 梗词典），执行 remember / recall / forget / consolidate。',
+        whenToUse:
+          '用户说“记住/忘掉/你还记得”、学到关于主人或自身的持久偏好与决定、想回顾最近发生的事、要查梗、要体检或导出记忆时。',
+        content,
+        source: 'dsh-memcore',
+        resourceBase: { kind: 'directory', path: cfg.dataDir },
+      })
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: skill')
+  } catch (error) {
+    warn(`技能注册失败（不影响记忆）：${error?.message ?? error}`)
+  }
+
+  // ---------------------------------------------------------------- 定时任务：日记 / 蒸馏
+  let disposeJobs = () => {}
+  try {
+    disposeJobs = startScheduler({
+      cfg,
+      store,
+      log: (line) => ctx.logger?.info?.(`[memory-core] ${line}`),
+    })
+  } catch (error) {
+    warn(`定时任务启动失败：${error?.message ?? error}`)
+  }
+  ctx.effect(() => disposeJobs, 'memory-core: jobs')
+
+  // ---------------------------------------------------------------- 浏览器面板用的 HTTP 接口
+  try {
+    if (typeof ctx.inject !== 'function') throw new Error('没有 inject 服务')
+    ctx.inject(['webServer'], (webCtx) => {
+      const reply = (res, code, obj) => {
+        res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify(obj))
+      }
+      const bodyOf = async (req) => {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const text = Buffer.concat(chunks).toString('utf8')
+        return text ? JSON.parse(text) : {}
+      }
+      const route = (path, handler) => {
+        const dispose = webCtx.webServer.register({ kind: 'exact', path, handler })
+        webCtx.effect(() => dispose, `memory-core route ${path}`)
+      }
+      const settingsOf = () => ({
+        enabled: cfg.enabled,
+        injectCore: cfg.injectCore,
+        injectRecall: cfg.injectRecall,
+        injectNudge: cfg.injectNudge,
+        autoCapture: cfg.autoCapture,
+        coreChars: cfg.coreChars,
+        recallChars: cfg.recallChars,
+        nudgeChars: cfg.nudgeChars,
+        importantMin: cfg.importantMin,
+        jobs: { enabled: cfg.jobs.enabled, diaryAt: cfg.jobs.diaryAt, distillAt: cfg.jobs.distillAt },
+        dataDir: cfg.dataDir,
+      })
+
+      route('/api/memory-core/state', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
+          return reply(res, 200, {
+            stats: store.stats(),
+            settings: settingsOf(),
+            insights: insights(store, memes),
+            checkup: checkup(store, { dataDir: cfg.dataDir, memes, jobs: cfg.jobs }),
+            memes: memes ? { ok: memes.ok, count: memes.count() } : { ok: false, count: 0 },
+            logs: safeJobLog(cfg.dataDir),
+          })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/facts', async (req, res) => {
+        try {
+          reload()
+          const url = new URL(req.url || '', 'http://x')
+          const q = String(url.searchParams.get('q') || '').trim()
+          const limit = Math.min(200, Number(url.searchParams.get('limit')) || 30)
+          const rows = q ? store.recall(q, limit) : store.recent(limit, 0)
+          return reply(res, 200, {
+            rows: rows.map((r) => ({
+              id: r.id,
+              ts: r.ts,
+              day: dayOf(r.ts),
+              kind: r.kind,
+              text: r.text,
+              tags: r.tags,
+              subject: r.subject,
+              importance: r.importance,
+              used: r.used_count,
+            })),
+          })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/remember', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const body = await bodyOf(req)
+          const result = store.addFact({
+            text: body.text,
+            kind: String(body.kind || 'fact'),
+            tags: String(body.tags || ''),
+            subject: String(body.subject || ''),
+            source: 'panel',
+            importance: Number(body.importance ?? 0.6),
+          })
+          return reply(res, 200, result)
+        } catch (error) {
+          return reply(res, 400, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/forget', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const body = await bodyOf(req)
+          const n = store.forget({ id: body.id, text: body.text, tag: body.tag })
+          return reply(res, 200, { removed: n })
+        } catch (error) {
+          return reply(res, 400, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/config', async (req, res) => {
+        try {
+          reload()
+          if (req.method === 'GET') return reply(res, 200, settingsOf())
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const patch = await bodyOf(req)
+          const file = join(cfg.dataDir, 'config.json')
+          let current = {}
+          try {
+            current = JSON.parse(readFileSync(file, 'utf8'))
+          } catch {
+            current = {}
+          }
+          for (const [k, v] of Object.entries(patch || {})) {
+            if (k === 'jobs' && v && typeof v === 'object') {
+              current.jobs = { ...(current.jobs || {}), ...v }
+            } else {
+              current[k] = v
+            }
+          }
+          writeFileSync(file, JSON.stringify(current, null, 2), 'utf8')
+          reload()
+          return reply(res, 200, { ok: true, settings: settingsOf() })
+        } catch (error) {
+          return reply(res, 400, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/graph', async (req, res) => {
+        try {
+          return reply(res, 200, exportGraph(store))
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/memes', async (req, res) => {
+        try {
+          const url = new URL(req.url || '', 'http://x')
+          const q = String(url.searchParams.get('q') || '').trim()
+          const limit = Math.min(30, Number(url.searchParams.get('limit')) || 10)
+          if (!memes?.ok) return reply(res, 200, { ok: false, rows: [] })
+          if (!q) return reply(res, 200, { ok: true, count: memes.count(), rows: [] })
+          return reply(res, 200, { ok: true, count: memes.count(), rows: memes.search(q, limit) })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/jobs', async (req, res) => {
+        try {
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const body = await bodyOf(req)
+          const job = String(body.job || 'diary')
+          const res2 = job === 'diary' ? await runDiaryOnce(store, cfg) : await runDistillOnce(store, cfg)
+          return reply(res, 200, { job, added: res2.added, lines: res2.lines })
+        } catch (error) {
+          return reply(res, 400, { error: error?.message ?? String(error) })
+        }
+      })
+      ctx.logger?.info?.('[memory-core] 面板接口已挂：/api/memory-core/*')
+    })
+  } catch (error) {
+    warn(`面板接口注册失败（前端会空一块）：${error?.message ?? error}`)
+  }
+}
+
+/** 读最近几条定时任务日志（面板上用）。 */
+function safeJobLog(dataDir, limit = 8) {
+  try {
+    const text = readFileSync(join(dataDir, 'jobs.log'), 'utf8')
+    return text.trim().split('\n').slice(-limit)
+  } catch {
+    return []
+  }
+}
+
+function getPath(obj, path) {
+  return String(path)
+    .split('.')
+    .reduce((acc, k) => (acc && typeof acc === 'object' ? acc[k] : undefined), obj)
+}
+
+function setPath(obj, path, value) {
+  const keys = String(path).split('.')
+  let cur = obj
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    if (!cur[keys[i]] || typeof cur[keys[i]] !== 'object') cur[keys[i]] = {}
+    cur = cur[keys[i]]
+  }
+  cur[keys[keys.length - 1]] = value
+}
+
+function writeFileSyncSafe(file, text) {
+  writeFileSync(file, text, 'utf8')
+}
+
+
+
+
+
+
+
