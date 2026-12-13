@@ -1,47 +1,184 @@
-# dsh-memcore（npm 上的发布名；插件 id 仍是 memory-core）
+# dsh-memcore / dsh-memory-core
 
-统一记忆内核（DSH 插件）。把「事实 / 日记 / 人格」装进一个 SQLite 文件，按预算注入上下文，并提供一组工具让模型自己记、自己查、自己删。
+> DeepSeek Harness（DSH）的统一记忆内核插件。
+> npm 包名 `dsh-memcore`，本机安装目录仍叫 `dsh-memory-core`，两者是同一份代码。
 
-## 它替代了什么
+把原来散在 5 个插件里的记忆能力收进一个 SQLite 库：**事实、日记、人格、关系图、梗词典**都在里面，配一套工具让模型自己记/查/删，配一块设置面板让人能看、能改、能导出。
 
-| 旧插件 | 能力 | 在本插件里的位置 |
+---
+
+## 一、它解决什么问题
+
+旧方案是五个插件各管一摊：长期记忆一个库、人格一个库、日记一个文件、梗词典一个 16MB 的库、图谱又一个脚本。结果是：
+
+- 数据分散，想「把这个人的事全导出来」要拼四五份文件；
+- 注入时各插件互相不知道对方注入了什么，容易重复、容易超预算；
+- 有的插件依赖已经冻结的 Python 脚本，环境一变就哑火；
+- 面板各自一个，切来切去。
+
+本插件把这些合并成一份 `memory.db` + 一份 `memes.db`，注入按统一预算切块，面板一个入口全管。
+
+---
+
+## 二、功能清单（详细）
+
+### 1. 上下文注入（4 段，按顺序、各自有预算）
+
+| 注入段 | 名字 | 默认顺序 | 作用 | 开关 |
+|---|---|---|---|---|
+| 长期底色 | `memory:core` | 300 | 人格 + 高重要度事实 + 近期事件 + 最近日记，常驻，给模型一个「这个人是谁、最近发生过什么」的底 | `injectCore` |
+| 按话召回 | `memory:recall` | 301 | 拿当前这句话去库里打分召回旧事，只在对题时引用 | `injectRecall` |
+| 主动提一句 | `memory:nudge` | 302 | 召回里重要度 ≥0.85 的，允许模型顺口提一句；接不上就不提 | `injectNudge` |
+| 今天的小事 | `memory:todo` | 303 | 到点没写日记/没蒸馏时，轻轻提醒模型去做（详见第 5 节） | `injectTodo` |
+
+每段都有独立字符预算（`coreChars` / `recallChars` / `nudgeChars`），超了截断，不会把上下文挤爆。
+
+**冷热分区（Archeon 思路）**：`recallCueOnly` 打开后，只有话里出现线索词（还记得/上次/以前/那次/你说过…）才去翻冷区。默认**关**——因为「我内存是多少」这种没有线索词但确实要查旧事的问题会被误伤。想省预算就自己开。
+
+**召回缓存**：同一句话（同 session + 同文本）在 `cacheMs`（默认 20 秒）内只算一次分，不重复查询。
+
+### 2. 工具（模型自己能调）
+
+| 工具 | 干什么 |
+|---|---|
+| `memory_remember` | 写一条记忆：`kind` 分 fact/event/preference/rule/insight，带 `importance`（0~1）和 `tags`；内容哈希去重，重复不写入 |
+| `memory_recall` | 按关键词/标签查，按「关键词命中 + 重要度 + 时间衰减」打分排序 |
+| `memory_forget` | 按 `id` / 原文片段 / 标签删除 |
+| `memory_diary` | 写日记，按天记，一天可多条；写完自动清掉当天的「待写」标记 |
+| `memory_daily` | 手动触发一次「日记/蒸馏」任务；headless 失败时会把当天标成待办，下次对话提醒模型补写 |
+| `memory_consolidate` | 统计事实/日记/人格数量，并重新生成可读的 `memory.md` |
+| `memory_insights` | 一句话说清库里现在有什么：多少条、最在意的是什么、最近动过什么 |
+| `memory_timeline` | 按时间倒序拉最近 N 条，附一份「成长」概览 |
+| `memory_graph` | 生成/刷新 `graph.html` 关系图，返回文件位置 |
+| `meme_search` | 查梗词典（6792 条中文网络梗），两段式：先按标题/别名精确命中，不够再按正文模糊补 |
+| `meme_feedback` | 给梗词条打反馈：good / bad / refine / missing，可带一句补充说明 |
+| `memory_admin` | 对话里改设置（和面板等效）：`enabled` / `injectCore` / `injectRecall` / `injectNudge` / `injectTodo` / `recallCueOnly` / `autoCapture` / 各字符预算 / `jobs.enabled` / `jobs.mode`；`value` 留空只查看 |
+
+### 3. 设置面板（DS 设置页 → 记忆内核，order 96）
+
+七个页签：
+
+1. **概览**：事实/日记/人格/梗词典四个计数、洞察、体检、最近任务日志；两个按钮——**整理记忆**（重新生成 memory.md + 报统计）、**导出 Markdown**（浏览器里直接下载 .md）。
+2. **事实**：搜索、按重要度排序查看、新增、删除。
+3. **日记**：倒序列表，显示日期、正文、标签。
+4. **人格**：`owner` / `self` 等键值，直接看到底稿。
+5. **关系图**：SVG 图，节点是事实/标签，可导出。
+6. **梗词典**：搜索 + 每条卡片下的「这条准 / 这条不准 / 补充」按钮 + 底部「我标过的反馈」列表。
+7. **设置**：总开关、四个注入开关、字符预算、重要度门槛、任务开关与时间、运行方式（提醒 / 后台硬跑）。
+
+所有开关写进 `config.json`，改完**不用重启**（每轮 `reload()` 读热配置）。
+
+### 4. 自动记录
+
+用户话里出现「记住…」「以后都…」「别再…」这类句式时，`autoCapture` 会抓一条落库（默认开），不用模型额外调工具。
+
+### 5. 定时任务（两种运行方式）
+
+| 方式 | 行为 | 需要 API key |
 |---|---|---|
-| dsh-plugin-memory | 长期 markdown 记忆、注入 | `facts` 表 + `memory:core` 注入段 |
-| dsh-archeon-mem | 冷热分层、按线索召回 | `memory:recall` 注入段（按当前消息关键词打分） |
-| dsh-mind-graph | 关键词召回注入 | 同上，且不再依赖已冻结的 `memory.py` |
-| dsh-persona-memory | 人格蒸馏、日记 | `persona` / `diary` 表 + `memory_diary` 工具 |
-| dsh-memewiki | 梗词典 | **不合并**（词典不是记忆，另行保留） |
+| `remind`（默认） | 到点只在库的 `meta` 里打一个 `pending` 标记并写日志；下一轮对话由 `memory:todo` 注入提醒，让当前对话的模型顺手写 | 不需要 |
+| `auto` | 到点 spawn 一个 headless 会话去硬跑日记/蒸馏 | 需要（headless profile 要有凭据） |
 
-## 配置
+默认时间是日记 `23:50`、蒸馏 `04:10`，可在面板改。`jobs.log` 记录每次挂载与触发。
 
-在 profile 的 `cordis.patch.yml` 里覆盖：
+> 本机实测：headless 方式会报 `MISSING_CREDENTIAL: llm-deepseek`，所以默认用 remind，绕开这个依赖。
 
-```yaml
-    config:
-      enabled: true
-      autoCapture: true      # 用户说“记住…”时自动落一条
-      coreChars: 2200        # 长期底色注入预算
-      recallChars: 1100      # 召回注入预算
-      importantMin: 0.7
-      recentDays: 45
-```
+### 6. 梗词典
 
-数据落在 `~/.dsh/memory-core/memory.db`，导出的可读版是 `memory.md`。
+- 数据是 cnmeme.wiki 的公开词条（6792 条），装插件时若发现 `<dataDir>/memes.db` 不存在，会从旧 memewiki 包里复制一份过来，不动原包。
+- 查询用 LIKE 两段式，够快且不建索引。
+- 反馈写在同库的 `memes_feedback` 表，面板可回看。
+- **词库更新**：`node scripts/sync-memes.mjs`（扫描全站 + 增量更新），支持 `--dry-run`、`--no-existing`、`--dir <数据目录>`；写库前自动备份 `memes.db.bak-<时间戳>`，写完更新 `meta.built_at` / `count`。
 
-## 工具
+> 注意：这个同步依赖 cnmeme.wiki 的 API。实测在部分网络环境下该站 20 秒超时，此时同步会卡在扫描阶段，属网络问题不是脚本问题。
 
-- `memory_remember`：写一条（事实/偏好/规矩/事件），内容哈希去重
-- `memory_recall`：按关键词查
-- `memory_forget`：按 id / 原文 / 标签删
-- `memory_consolidate`：统计 + 导出 markdown
-- `memory_diary`：写日记
+### 7. 关系图 / 报表
 
-## 迁移
+- `insights`：一句话总结库里现在有什么。
+- `checkup`：体检——库大小、条目数、最近写入时间、任务是否开启、梗库是否就位。
+- `timeline` / `growth`：时间线与成长概览。
+- `writeGraph` / `exportGraph`：生成 `graph.html`（本地可打开的 SVG 关系图），面板里也直接渲染。
+
+### 8. 迁移与修库脚本
+
+| 脚本 | 作用 |
+|---|---|
+| `scripts/import.mjs` | 从旧插件数据导入：`~/.dsh/memories/**/*.md`、`~/.memory/**/*.md`、`~/.dsh/whale-diary*.md`；先跑不带参数看统计，`--apply` 才真写；内容哈希去重 |
+| `scripts/repair.mjs` | 修库：去重复、补字段、重建索引 |
+| `scripts/finalize.mjs` | 收尾：补 `meta`、统计、生成 memory.md |
+| `scripts/sync-memes.mjs` | 词库增量同步（见上） |
+| `skills/memory.md` | 给模型的技能说明：什么时候该记、该查、该删 |
+
+---
+
+## 三、安装
 
 ```powershell
-& "C:\Users\<user>\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe" scripts/import.mjs          # 先看统计
-& "..." scripts/import.mjs --apply    # 真写
+# 1) 装包（或用 file: 指向本地目录）
+npm i dsh-memcore
+
+# 2) 让 DS 加载：profile 的 package.json 里加两处
+#    dependencies:  "dsh-memory-core": "file:C:/Users/<user>/.dsh/local-packages/dsh-memory-core"
+#    dsh.profile.bundles: 追加 "dsh-memory-core"
+
+# 3) patch 里开条目（cordis.patch.yml）
 ```
 
-数据源：`~/.dsh/memories/**/*.md`、`~/.memory/**/*.md`、`~/.dsh/whale-diary*.md`。
-重复内容不会二次写入（内容哈希去重）。
+```yaml
+- id: memory-core
+  name: dsh-memory-core
+  config:
+    enabled: true
+    autoCapture: true
+    coreChars: 2200
+    recallChars: 1100
+    injectTodo: true
+    jobs:
+      enabled: true
+      mode: remind
+```
+
+> 关键坑：只在 `cordis.patch.yml` 里 `insert` **不会**被加载，DS 只认 profile `package.json` 的 `dependencies` + `dsh.profile.bundles` 白名单。这一点踩过一次，记在这里。
+
+---
+
+## 四、文件与数据
+
+```
+~/.dsh/memory-core/
+  memory.db          事实 / 日记 / 人格 / meta（SQLite）
+  memory.md          人可读导出（consolidate 生成）
+  memes.db           梗词典 6792 条 + memes_feedback
+  config.json        热配置（覆盖 patch 默认值）
+  jobs.log           定时任务日志
+  graph.html         关系图
+```
+
+表结构：`facts(id, ts, text, kind, importance, tags, hash)`、`diary(id, ts, day, text, tags)`、`persona(key, value, ts)`、`meta(key, v)`、`memes(title, slug, tags, usage, origin, other, summary, aliases)`、`memes_feedback(id, ts, title, verdict, note)`。
+
+---
+
+## 五、已知边界（别当成 bug）
+
+- `auto` 模式需要 headless profile 有可用的 LLM 凭据，没有就退回 `remind`。
+- `recallCueOnly` 打开会漏掉「没有线索词的旧事提问」，默认关。
+- 面板的真实渲染只在 DS 内验证过入口注册（`settings.section / memory-core / order 96`），无桌面截图能力时无法逐像素确认。
+- `sync-memes.mjs` 依赖外站 API，网络不通时不会自动降级。
+
+---
+
+## 六、和旧插件的关系
+
+| 旧插件 | 现在 |
+|---|---|
+| dsh-plugin-memory | 事实库 + `memory:core` 注入 |
+| dsh-archeon-mem | 冷热分区思路 → `recallCueOnly` + 召回缓存 |
+| dsh-mind-graph | 关键词召回 → `memory:recall` |
+| dsh-persona-memory（distill + journal） | `persona` / `diary` 表 + `memory_diary` 工具（MIT，来源 Speraymer） |
+| dsh-memewiki | 梗词典合并进 `memes.db` + 面板反馈页 |
+
+---
+
+## 许可证
+
+MIT。人格蒸馏部分基于 [dsh-persona-distill](https://github.com/Speraymer/dsh-persona-distill)（MIT），版权归原作者。

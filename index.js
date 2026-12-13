@@ -746,7 +746,7 @@ export function apply(ctx, rawConfig) {
               type: 'object',
               properties: {
                 title: { type: 'string', description: '梗名' },
-                verdict: { type: 'string', enum: ['good', 'bad', 'missing'], description: '好用/不好用/缺条目' },
+                verdict: { type: 'string', enum: ['good', 'bad', 'refine', 'missing'], description: '好用/不好用/要补充/缺条目' },
                 note: { type: 'string', description: '补充说明，可空' },
               },
               required: ['title', 'verdict'],
@@ -827,13 +827,13 @@ export function apply(ctx, rawConfig) {
       }
     }, 'memory-core: daily job tool')
 
-    // ---- 设置（没有前端面板，改用 config.json + 这个工具代替）
+    // ---- 设置（对话里改设置；有面板时也能用，双通道）
     ctx.effect(() => {
       const dispose = reg(
         {
           name: 'memory_admin',
           description:
-            '查看或修改记忆设置（相当于旧插件的设置页）。key 支持：injectNudge / injectRecall / injectCore / jobs.enabled / coreChars / recallChars / autoCapture。value 留空表示只查看。',
+            '查看或修改记忆设置（和面板等效的对话入口）。key 支持：enabled / injectCore / injectRecall / injectNudge / injectTodo / recallCueOnly / autoCapture / coreChars / recallChars / nudgeChars / importantMin / jobs.enabled / jobs.mode。value 留空表示只查看。',
           parameters: {
             type: 'object',
             properties: {
