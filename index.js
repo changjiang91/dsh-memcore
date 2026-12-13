@@ -281,10 +281,17 @@ export function apply(ctx, rawConfig) {
       if (!cfg.enabled || !cfg.injectCore) return ''
       const parts = []
 
-      // soul: 开头是人设卡的存档副本，soul-md 自己会注入，这里不重复塞进上下文
-      const persona = store.allPersona(8).filter((p) => !String(p.key).startsWith('soul:'))
-      if (persona.length) {
-        const lines = persona
+      // 人设以库里的 soul:<卡名> 为准（从 patch 汇入的整张卡）；没有才退回 self/owner 摘要。
+      // self 里那句“有人骂直接骂回去”和卡里“从不说伤人的话”是冲突的，所以有卡时不再注入 self。
+      const personaRows = store.allPersona(8)
+      const souls = personaRows.filter((p) => String(p.key).startsWith('soul:'))
+      const others = personaRows.filter((p) => !String(p.key).startsWith('soul:'))
+      if (souls.length) {
+        parts.push(`【人设】\n${clipAtLine(souls[0].value, 1500)}`)
+        const owner = others.find((p) => p.key === 'owner')
+        if (owner) parts.push(`【主人档案】\n${clipAtLine(owner.value, 500)}`)
+      } else if (others.length) {
+        const lines = others
           .map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`)
           .join('\n')
         parts.push(`【人格底色】\n${lines}`)
