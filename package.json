@@ -1,6 +1,6 @@
 {
   "name": "dsh-memcore",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "统一记忆内核：SQLite 事件库 + 预算注入 + remember/recall/forget/consolidate + 日记与人格 + 关系图 + 梗词典 + 设置面板，替代散装的多个记忆插件。",
   "license": "MIT",
   "type": "module",
@@ -45,8 +45,15 @@
     "记忆"
   ],
   "author": {
-    "name": "thawline",
-    "email": "thawline@users.noreply.github.com"
+    "name": "changjiang91",
+    "email": "changjiang91@users.noreply.github.com"
   },
-  "homepage": "https://github.com/thawline/dsh-memcore#readme"
+  "homepage": "https://github.com/changjiang91/dsh-memcore#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/changjiang91/dsh-memcore.git"
+  },
+  "bugs": {
+    "url": "https://github.com/changjiang91/dsh-memcore/issues"
+  }
 }
