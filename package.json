@@ -1,6 +1,6 @@
 {
   "name": "dsh-memcore",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "统一记忆内核：事实/日记/人格/梗词典收进一个库，4 段预算注入 + 10 个工具 + 7 页设置面板 + 定时提醒写日记 + 关系图与 Markdown 导出，替代散装的 5 个记忆插件。",
   "license": "MIT",
   "type": "module",
