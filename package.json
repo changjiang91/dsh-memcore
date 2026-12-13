@@ -1,6 +1,6 @@
 {
   "name": "dsh-memcore",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "统一记忆内核：SQLite 事件库 + 预算注入 + remember/recall/forget/consolidate + 日记与人格 + 关系图 + 梗词典 + 设置面板，替代散装的多个记忆插件。",
   "license": "MIT",
   "type": "module",

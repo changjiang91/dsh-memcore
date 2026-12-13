@@ -20,7 +20,7 @@ import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
 import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
 import { clip, dayOf } from './lib/text.js'
 
-export const name = 'dsh-memcore'
+export const name = 'dsh-memory-core'
 export const inject = ['systemPrompt', 'tools']
 
 const DEFAULTS = {
@@ -29,6 +29,7 @@ const DEFAULTS = {
   injectCore: true,
   injectRecall: true,
   injectNudge: true,
+  injectTodo: true, // 今天该写日记/蒸馏时，在提示词里轻轻提一句
   tools: true,
   autoCapture: true, // 用户说“记住…”时自动落一条
   coreChars: 2200,
@@ -37,6 +38,7 @@ const DEFAULTS = {
   coreOrder: 300,
   recallOrder: 301,
   nudgeOrder: 302,
+  todoOrder: 303,
   importantMin: 0.7,
   importantLimit: 6,
   recentDays: 45,
@@ -50,6 +52,7 @@ const DEFAULTS = {
     enabled: true,
     diaryAt: '23:50',
     distillAt: '04:10',
+    mode: 'remind', // remind = 到点只写“待办”提醒，由对话里的模型自己写；auto = 开 headless 硬跑
     snowlumaLogDir: '',
     timeoutMs: 240000,
   },
@@ -315,6 +318,32 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** 今天该做的记忆小事（日记 / 蒸馏）：只提醒，不替模型写，省掉 headless 的 API key 依赖 */
+  const buildTodo = (context) => {
+    try {
+      if (!cfg.enabled || !cfg.injectTodo) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      if (sid && gatedOff.has(sid)) return ''
+      const today = dayOf(Date.now())
+      const items = []
+      try {
+        if (store.metaGet(`job:diary:${today}`) === 'pending') {
+          items.push('今天的日记还没写：用 memory_diary 记 3~5 件今天真实发生过、或你自己在意的事，写完不用汇报格式')
+        }
+        if (store.metaGet(`job:distill:${today}`) === 'pending') {
+          items.push('今天的人格蒸馏还没做：可以从最近对话里提炼 1 条 memory_remember（kind 用 insight）')
+        }
+      } catch {
+        /* 库读不到就当没有待办 */
+      }
+      if (!items.length) return ''
+      return `【今天的小事】\n${items.map((x) => `- ${x}`).join('\n')}\n（合适的时候顺手做掉，做完了自然说一句就行；手头正忙就先放着。）`
+    } catch (error) {
+      warn(`待办提醒组装失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
   ctx.effect(
     () =>
       ctx.systemPrompt.section({
@@ -346,6 +375,17 @@ export function apply(ctx, rawConfig) {
         text: buildNudge,
       }),
     'memory-core: nudge section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:todo',
+        order: cfg.todoOrder,
+        interpolate: false,
+        text: buildTodo,
+      }),
+    'memory-core: todo section',
   )
 
   // ---------------------------------------------------------------- 工具
@@ -537,6 +577,13 @@ export function apply(ctx, rawConfig) {
           execute: async (args) => {
             try {
               const res = store.addDiary({ text: args?.text, day: String(args?.day || dayOf()) })
+              if (res.ok) {
+                try {
+                  store.metaSet(`job:diary:${dayOf(Date.now())}`, 'done')
+                } catch {
+                  /* 清标记失败不影响写日记 */
+                }
+              }
               return { text: res.ok ? '日记写好了' : `没写：${res.reason}` }
             } catch (error) {
               return { text: `写日记失败：${error?.message ?? error}` }
@@ -735,11 +782,27 @@ export function apply(ctx, rawConfig) {
           execute: async (args) => {
             try {
               const job = String(args?.job || 'diary')
+              const day = dayOf(Date.now())
               const res =
                 job === 'diary'
                   ? await runDiaryOnce(store, cfg)
                   : await runDistillOnce(store, cfg)
-              if (!res.lines) return { text: '没拿到可用输出（headless 没起来或模型没按格式回）' }
+              if (!res.lines) {
+                try {
+                  store.metaSet(`job:${job}:${day}`, 'pending')
+                } catch {
+                  /* 忽略 */
+                }
+                return {
+                  text:
+                    'headless 没跑成（多半是缺 API key）。已标记为“今天待做”，下次对话我会提醒你/我自己写；你也可以直接用 memory_diary / memory_remember 手写。',
+                }
+              }
+              try {
+                store.metaSet(`job:${job}:${day}`, 'done')
+              } catch {
+                /* 忽略 */
+              }
               return { text: `${job === 'diary' ? '日记' : '蒸馏'}跑完，新增 ${res.added} 条` }
             } catch (error) {
               return { text: `任务失败：${error?.message ?? error}` }
@@ -868,7 +931,7 @@ export function apply(ctx, rawConfig) {
         whenToUse:
           '用户说“记住/忘掉/你还记得”、学到关于主人或自身的持久偏好与决定、想回顾最近发生的事、要查梗、要体检或导出记忆时。',
         content,
-        source: 'dsh-memcore',
+        source: 'dsh-memory-core',
         resourceBase: { kind: 'directory', path: cfg.dataDir },
       })
       return () => {
@@ -919,12 +982,13 @@ export function apply(ctx, rawConfig) {
         injectCore: cfg.injectCore,
         injectRecall: cfg.injectRecall,
         injectNudge: cfg.injectNudge,
+        injectTodo: cfg.injectTodo,
         autoCapture: cfg.autoCapture,
         coreChars: cfg.coreChars,
         recallChars: cfg.recallChars,
         nudgeChars: cfg.nudgeChars,
         importantMin: cfg.importantMin,
-        jobs: { enabled: cfg.jobs.enabled, diaryAt: cfg.jobs.diaryAt, distillAt: cfg.jobs.distillAt },
+        jobs: { enabled: cfg.jobs.enabled, diaryAt: cfg.jobs.diaryAt, distillAt: cfg.jobs.distillAt, mode: cfg.jobs.mode },
         dataDir: cfg.dataDir,
       })
 
@@ -1050,13 +1114,64 @@ export function apply(ctx, rawConfig) {
         }
       })
 
+      route('/api/memory-core/diary', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
+          const url = new URL(req.url || '', 'http://x')
+          const limit = Math.min(200, Number(url.searchParams.get('limit')) || 30)
+          const rows = store.recentDiary(limit)
+          return reply(res, 200, {
+            rows: rows.map((r) => ({ id: r.id, ts: r.ts, day: r.day, text: r.text, tags: r.tags })),
+          })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/persona', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
+          const url = new URL(req.url || '', 'http://x')
+          const limit = Math.min(100, Number(url.searchParams.get('limit')) || 20)
+          const rows = store.allPersona(limit)
+          return reply(res, 200, { rows: rows.map((r) => ({ key: r.key, value: r.value, ts: r.ts })) })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/export', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
+          const out = store.exportMarkdown()
+          let text = ''
+          try {
+            text = readFileSync(out, 'utf8')
+          } catch {
+            text = ''
+          }
+          return reply(res, 200, { markdown: text, path: out })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
       route('/api/memory-core/jobs', async (req, res) => {
         try {
           if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
           const body = await bodyOf(req)
           const job = String(body.job || 'diary')
+          const mode = String(body.mode || cfg.jobs.mode || 'remind')
+          if (mode === 'remind') {
+            const day = dayOf(Date.now())
+            store.metaSet(`job:${job}:${day}`, 'pending')
+            return reply(res, 200, { job, mode, marked: true })
+          }
           const res2 = job === 'diary' ? await runDiaryOnce(store, cfg) : await runDistillOnce(store, cfg)
-          return reply(res, 200, { job, added: res2.added, lines: res2.lines })
+          return reply(res, 200, { job, mode, added: res2.added, lines: res2.lines })
         } catch (error) {
           return reply(res, 400, { error: error?.message ?? String(error) })
         }
