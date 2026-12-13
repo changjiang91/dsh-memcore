@@ -16,6 +16,7 @@ import { homedir } from 'node:os'
 import { readFileSync, writeFileSync, statSync } from 'node:fs'
 import { MemoryStore } from './lib/db.js'
 import { MemeBook } from './lib/memes.js'
+import { ingestExternal } from './lib/ingest.js'
 import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
 import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
 import { clip, dayOf } from './lib/text.js'
@@ -141,6 +142,18 @@ export function apply(ctx, rawConfig) {
     return
   }
   ctx.logger?.info?.(`[memory-core] 就绪：${store.file}`)
+
+  // 启动时把还留在 md 里的记忆（soul-md / .memory / 鲸的两本日记）增量收进库，重复不会长第二份
+  try {
+    const ingested = ingestExternal(store)
+    if (ingested.facts || ingested.diary || ingested.persona) {
+      ctx.logger?.info?.(
+        `[memory-core] 外部记忆汇入：事实 +${ingested.facts}，日记 +${ingested.diary}，人格 +${ingested.persona}`,
+      )
+    }
+  } catch (error) {
+    warn(`外部记忆汇入失败：${error?.message ?? error}`)
+  }
 
   /** 梗词典（合并自 dsh-memewiki），库复制到自己目录，读不动原包 */
   let memes = null
@@ -1159,6 +1172,22 @@ export function apply(ctx, rawConfig) {
             path: out,
             bytes: size,
             text: `事实 ${s.facts} 条、日记 ${s.diary} 条、人格 ${s.persona} 条；已导出 ${out}（${(size / 1024).toFixed(0)} KB）`,
+          })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/sync', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const report = ingestExternal(store)
+          return reply(res, 200, {
+            ok: true,
+            ...report,
+            stats: store.stats(),
+            text: `汇入完成：事实 +${report.facts}（重复 ${report.factsDup}），日记 +${report.diary}（重复 ${report.diaryDup}），人格 +${report.persona}`,
           })
         } catch (error) {
           return reply(res, 500, { error: error?.message ?? String(error) })

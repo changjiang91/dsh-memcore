@@ -92,18 +92,33 @@
 
 > 注意：这个同步依赖 cnmeme.wiki 的 API。实测在部分网络环境下该站 20 秒超时，此时同步会卡在扫描阶段，属网络问题不是脚本问题。
 
-### 7. 关系图 / 报表
+### 7. 外部记忆汇入（把散在外面的记忆并成一份）
+
+还在 md 文件里的记忆会被增量收进同一个库，读的时候只查库这一处：
+
+| 来源 | 收成什么 |
+|---|---|
+| `<DSH_HOME>/memories/**/*.md`（soul-md / 旧 plugin-memory 的记忆页） | 列表项 → 事实（kind=fact） |
+| `~/.memory/**/*.md`（页面库：user / projects / log） | 列表项 → 事实 |
+| `~/.dsh/whale-diary*.md`（鲸的两本日记） | `## 日期` 分节 → 日记 |
+
+- **去重**：事实、日记都靠内容 hash 唯一约束，同一段重复跑不会长出第二份；重复时接口如实返回 `factsDup / diaryDup`，不谎报成功。
+- **不覆盖**：人格（self / owner）只在库里没有时才补，不会把蒸馏好的自述冲掉。
+- **触发时机**：插件启动时自动跑一次；面板概览的「汇入外部 md」按钮；`POST /api/memory-core/sync`；命令行 `node scripts/import.mjs --apply`。
+- **边界**：这是单向汇入，源文件仍由 soul-md / bili-whale 自己写，本插件只负责收进来读；不做反向写回，避免两边互相覆盖。
+
+### 8. 关系图 / 报表
 
 - `insights`：一句话总结库里现在有什么。
 - `checkup`：体检——库大小、条目数、最近写入时间、任务是否开启、梗库是否就位。
 - `timeline` / `growth`：时间线与成长概览。
 - `writeGraph` / `exportGraph`：生成 `graph.html`（本地可打开的 SVG 关系图），面板里也直接渲染。
 
-### 8. 迁移与修库脚本
+### 9. 迁移与修库脚本
 
 | 脚本 | 作用 |
 |---|---|
-| `scripts/import.mjs` | 从旧插件数据导入：`~/.dsh/memories/**/*.md`、`~/.memory/**/*.md`、`~/.dsh/whale-diary*.md`；先跑不带参数看统计，`--apply` 才真写；内容哈希去重 |
+| `scripts/import.mjs` | 命令行壳：`--apply` 才真写；解析与去重逻辑都在 `lib/ingest.js`，和运行时同步共用一份 |
 | `scripts/repair.mjs` | 修库：去重复、补字段、重建索引 |
 | `scripts/finalize.mjs` | 收尾：补 `meta`、统计、生成 memory.md |
 | `scripts/sync-memes.mjs` | 词库增量同步（见上） |
@@ -164,6 +179,7 @@ npm i dsh-memcore
 - `recallCueOnly` 打开会漏掉「没有线索词的旧事提问」，默认关。
 - 面板的真实渲染只在 DS 内验证过入口注册（`settings.section / memory-core / order 96`），无桌面截图能力时无法逐像素确认。
 - `sync-memes.mjs` 依赖外站 API，网络不通时不会自动降级。
+- 外部 md 记忆是**单向汇入**：库里能读到全部，但反向写回不开放，删除源文件不影响已入库内容。
 
 ---
 
