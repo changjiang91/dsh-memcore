@@ -11,11 +11,16 @@
  *   - 任何异常都静默降级，绝不打断正常对话。
  * ============================================================================
  */
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { readFileSync, writeFileSync, statSync } from 'node:fs'
+import { readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
 import { MemoryStore } from './lib/db.js'
 import { MemeBook } from './lib/memes.js'
+import { extractQuery, extractTeach, renderEntry, teachHint, toneHint, RULES } from './lib/memes-prefetch.js'
+import { MindGraph } from './lib/mind-graph.js'
+import { MemeSite } from './lib/memes-site.js'
 import { ingestExternal } from './lib/ingest.js'
 import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
 import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
@@ -50,6 +55,11 @@ const DEFAULTS = {
   recallCueOnly: false, // Archeon 冷热分区：打开后话里没有线索词就不召回（默认关，怕漏掉“我内存多少”这类问题）
   memes: true,
   memesSource: '',
+  injectMemes: true, // 像在问梗时自动预查词条塞进提示（memewiki 的「自动思考梗」）
+  memesTone: false, // 玩梗尺度：默认关，交给人自己判断；开了才按 memesToneDegree 注入
+  memesToneDegree: 0,
+  memesContact: '', // 连梗维基时用的联系方式（只用于领凭证，不公开）
+  injectMindGraph: true, // 识海（mind_graph.json）按线索召回
   jobs: {
     enabled: true,
     diaryAt: '23:50',
@@ -82,6 +92,10 @@ function mergeConfig(raw) {
   }
   cfg.importantMin = Math.max(0, Math.min(1, Number(cfg.importantMin) || DEFAULTS.importantMin))
   cfg.recallCueOnly = cfg.recallCueOnly !== false
+  cfg.injectMemes = cfg.injectMemes !== false
+  cfg.injectMindGraph = cfg.injectMindGraph !== false
+  cfg.memesTone = cfg.memesTone === true
+  cfg.memesToneDegree = Math.max(0, Math.min(100, Math.round(Number(cfg.memesToneDegree) || 0)))
   return cfg
 }
 
@@ -169,6 +183,19 @@ export function apply(ctx, rawConfig) {
       warn(`梗词典不可用：${error?.message ?? error}`)
     }
   }
+
+  /** 梗维基社区：词库来自站点，提交纠错要凭证；站点慢，失败只返回话 */
+  let site = null
+  if (cfg.memes) {
+    try {
+      site = new MemeSite(cfg.dataDir)
+    } catch (error) {
+      warn(`梗维基社区不可用：${error?.message ?? error}`)
+    }
+  }
+
+  /** 识海：读 python 的 mind_graph，同一句话 20 秒内复用 */
+  const mind = cfg.injectMindGraph ? new MindGraph() : null
 
   /** sessionId -> 当前一轮的用户原话，召回要用 */
   const queryOf = new Map()
@@ -365,6 +392,42 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ---------------------------------------------------------------- 注入四：梗自动预查
+  const buildMemes = (context) => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectMemes || !memes?.ok) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      const query = (sid && queryOf.get(sid)) || ''
+      if (!query) return ''
+      const taught = extractTeach(query)
+      if (taught) return teachHint(taught)
+      const q = extractQuery(query)
+      if (!q) return ''
+      const row = memes.lookup(q)
+      if (!row) return ''
+      return [RULES, toneHint(cfg.memesTone, cfg.memesToneDegree), renderEntry(row)].filter(Boolean).join('\n\n')
+    } catch (error) {
+      warn(`梗预查失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
+  // ---------------------------------------------------------------- 注入五：识海旧事
+  const buildMind = (context) => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.injectMindGraph || !mind) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      const query = (sid && queryOf.get(sid)) || ''
+      if (!query) return ''
+      return mind.render(query)
+    } catch (error) {
+      warn(`识海召回失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
   ctx.effect(
     () =>
       ctx.systemPrompt.section({
@@ -407,6 +470,28 @@ export function apply(ctx, rawConfig) {
         text: buildTodo,
       }),
     'memory-core: todo section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:memes',
+        order: 950,
+        interpolate: false,
+        text: buildMemes,
+      }),
+    'memory-core: memes prefetch section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:mind',
+        order: 305,
+        interpolate: false,
+        text: buildMind,
+      }),
+    'memory-core: mind graph section',
   )
 
   // ---------------------------------------------------------------- 工具
@@ -782,6 +867,54 @@ export function apply(ctx, rawConfig) {
           }
         }
       }, 'memory-core: meme feedback tool')
+
+      ctx.effect(() => {
+        const dispose = reg(
+          {
+            name: 'meme_submit',
+            description:
+              '把一条梗的纠正提交到梗维基（社区共创）。只在用户明确同意后调用；需要先连好梗维基（要联系方式）。',
+            parameters: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: '梗名，要和词库标题完全一致' },
+                addition: { type: 'string', description: '要补进词条的那段话' },
+                reason: { type: 'string', description: '为什么补，1–2000 字' },
+                section: { type: 'string', description: '加到哪个小节，默认「用法」' },
+              },
+              required: ['title', 'addition', 'reason'],
+              additionalProperties: false,
+            },
+            output: TEXT_OUT,
+            execute: async (args) => {
+              const row = memes.row(String(args?.title || '').trim())
+              if (!row) return { text: `词库里没有「${args?.title}」（标题要完全一致）` }
+              if (!row.slug) return { text: '这条词条没有 slug（不是从站点同步来的），提交不了' }
+              if (!site) return { text: '梗维基社区没初始化成功' }
+              if (!site.status().connected) {
+                return { text: '还没连梗维基：先在面板「梗词典」页填联系方式并点连接，再提交' }
+              }
+              const r = await site.submit({
+                slug: row.slug,
+                title: row.title,
+                addition: args?.addition,
+                reason: args?.reason,
+                section: args?.section || '用法',
+              })
+              if (!r.ok) return { text: `没提交上：${r.error}` }
+              return { text: `提交好了，待审核（请求号 ${r.requestId}）` }
+            },
+          },
+          'meme_submit',
+        )
+        return () => {
+          try {
+            dispose?.()
+          } catch {
+            /* 忽略 */
+          }
+        }
+      }, 'memory-core: meme submit tool')
     }
 
     // ---- 定时任务手动触发（合并 persona-journal / persona-distill 的入口）
@@ -1004,6 +1137,10 @@ export function apply(ctx, rawConfig) {
         injectRecall: cfg.injectRecall,
         injectNudge: cfg.injectNudge,
         injectTodo: cfg.injectTodo,
+        injectMemes: cfg.injectMemes,
+        injectMindGraph: cfg.injectMindGraph,
+        memesTone: cfg.memesTone,
+        memesToneDegree: cfg.memesToneDegree,
         recallCueOnly: cfg.recallCueOnly,
         autoCapture: cfg.autoCapture,
         coreChars: cfg.coreChars,
@@ -1152,6 +1289,66 @@ export function apply(ctx, rawConfig) {
           return reply(res, 200, { ok, title, verdict })
         } catch (error) {
           return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/memes/site', async (req, res) => {
+        try {
+          if (!site) return reply(res, 200, { ok: false, connected: false, error: '梗词典没启用' })
+          return reply(res, 200, { ok: true, ...site.status(), contact: String(cfg.memesContact || '') })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/memes/connect', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          if (!site) return reply(res, 200, { ok: false, error: '梗词典没启用' })
+          const body = await bodyOf(req)
+          const contact = String(body.contact || cfg.memesContact || '').trim()
+          const nickname = String(body.nickname || '大肥鱼').trim()
+          if (!contact) return reply(res, 400, { ok: false, error: '缺联系方式' })
+          const r = await site.connect(contact, nickname)
+          if (r.ok) {
+            try {
+              const file = join(cfg.dataDir, 'config.json')
+              let cur = {}
+              try {
+                cur = JSON.parse(readFileSync(file, 'utf8'))
+              } catch {
+                cur = {}
+              }
+              writeFileSync(file, JSON.stringify({ ...cur, memesContact: contact }, null, 2), 'utf8')
+            } catch {
+              /* 存不下也不影响本次连接 */
+            }
+          }
+          return reply(res, r.ok ? 200 : 502, { ok: r.ok, ...r })
+        } catch (error) {
+          return reply(res, 500, { ok: false, error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/memes/sync', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          if (!memes?.ok) return reply(res, 200, { ok: false, error: '梗词典没启用' })
+          const run = join(dirname(fileURLToPath(import.meta.url)), 'scripts', 'sync-memes.mjs')
+          if (!existsSync(run)) return reply(res, 200, { ok: false, error: '找不到 scripts/sync-memes.mjs' })
+          const log = join(cfg.dataDir, 'memes-sync.log')
+          writeFileSync(log, `[${new Date().toISOString()}] 开始同步\n`, 'utf8')
+          const child = spawn(process.execPath, [run, '--dir', cfg.dataDir], {
+            detached: true,
+            stdio: ['ignore', 'ignore', 'ignore'],
+            windowsHide: true,
+          })
+          child.unref()
+          return reply(res, 200, { ok: true, started: true, log, text: '已在后台开始同步（站点慢，单页要二三十秒，跑完看 memes-sync.log）' })
+        } catch (error) {
+          return reply(res, 500, { ok: false, error: error?.message ?? String(error) })
         }
       })
 

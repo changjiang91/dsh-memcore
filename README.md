@@ -22,7 +22,7 @@
 
 ## 二、功能清单（详细）
 
-### 1. 上下文注入（4 段，按顺序、各自有预算）
+### 1. 上下文注入（6 段，按顺序、各自有预算）
 
 | 注入段 | 名字 | 默认顺序 | 作用 | 开关 |
 |---|---|---|---|---|
@@ -30,6 +30,8 @@
 | 按话召回 | `memory:recall` | 301 | 拿当前这句话去库里打分召回旧事，只在对题时引用 | `injectRecall` |
 | 主动提一句 | `memory:nudge` | 302 | 召回里重要度 ≥0.85 的，允许模型顺口提一句；接不上就不提 | `injectNudge` |
 | 今天的小事 | `memory:todo` | 303 | 到点没写日记/没蒸馏时，轻轻提醒模型去做（详见第 5 节） | `injectTodo` |
+| 识海旧事 | `memory:mind` | 305 | 拿当前这句话去 `mind_graph.json` 召回旧事（第 11 节） | `injectMindGraph` |
+| 梗自动预查 | `memory:memes` | 950 | 像在问梗时先把词条查好塞进来（第 10 节） | `injectMemes` |
 
 每段都有独立字符预算（`coreChars` / `recallChars` / `nudgeChars`），超了截断，不会把上下文挤爆。
 
@@ -52,6 +54,7 @@
 | `memory_graph` | 生成/刷新 `graph.html` 关系图，返回文件位置 |
 | `meme_search` | 查梗词典（6792 条中文网络梗），两段式：先按标题/别名精确命中，不够再按正文模糊补 |
 | `meme_feedback` | 给梗词条打反馈：good / bad / refine / missing，可带一句补充说明 |
+| `meme_submit` | 把一条纠正提交到梗维基（要用户同意；需先连好站点）。只给要补的那段，插件自己拉原文拼接 |
 | `memory_admin` | 对话里改设置（和面板等效）：`enabled` / `injectCore` / `injectRecall` / `injectNudge` / `injectTodo` / `recallCueOnly` / `autoCapture` / 各字符预算 / `jobs.enabled` / `jobs.mode`；`value` 留空只查看 |
 
 ### 3. 设置面板（DS 设置页 → 记忆内核，order 96）
@@ -63,7 +66,7 @@
 3. **日记**：倒序列表，显示日期、正文、标签。
 4. **人格**：`owner` / `self` 等键值，直接看到底稿；`soul:<卡名>` 是从 patch 汇入的人设卡存档（只读展示，不重复注入）。
 5. **关系图**：SVG 图，节点是事实/标签，可导出。
-6. **梗词典**：搜索 + 每条卡片下的「这条准 / 这条不准 / 补充」按钮 + 底部「我标过的反馈」列表。
+6. **梗词典**：搜索 + 每条卡片下的「这条准 / 这条不准 / 补充」按钮 + 底部「我标过的反馈」列表；顶部「梗维基社区」可填联系方式领凭证、一键同步社区词库。
 7. **设置**：总开关、四个注入开关、字符预算、重要度门槛、任务开关与时间、运行方式（提醒 / 后台硬跑）；底部 **现在写日记 / 现在蒸馏人格** 两个按钮可直接触发一次任务（提醒模式下只打待办标记并提示回到对话里写）。
 
 所有开关写进 `config.json`，改完**不用重启**（每轮 `reload()` 读热配置）。
@@ -116,7 +119,22 @@
 - `timeline` / `growth`：时间线与成长概览。
 - `writeGraph` / `exportGraph`：生成 `graph.html`（本地可打开的 SVG 关系图），面板里也直接渲染。
 
-### 9. 迁移与修库脚本
+### 10. 梗自动预查与社区（补齐 memewiki 的三块）
+
+- **自动预查**：每轮看最后一条用户消息。像在问梗（「X是什么梗 / 听说过X吗 / 裸词」）就先查词条，把「怎么用/怎么接 + 出处」塞进 `memory:memes`；用户是在讲梗（「这是X的梗」）则换成「先接住，再问要不要反馈」，不会去查。
+- **玩梗尺度**：`memesTone` 打开后按 `memesToneDegree`（0–100 分四档）注入一段口径；默认关，交给人自己判断。
+- **社区下载**：面板「梗词典 → 梗维基社区 → 同步社区词库」调 `POST /api/memory-core/memes/sync`，后台跑 `scripts/sync-memes.mjs`，日志在 `memes-sync.log`。
+- **社区提交**：先填联系方式点「连接梗维基」领 90 天凭证（`POST /api/memory-core/memes/connect`），之后模型调 `meme_submit` 只交「要补的那段」，插件自己拉站点原文、按小节拼好再提交。
+- **实测边界**：cnmeme.wiki 的接口在本机很慢（单次 20–30 秒，首页 4 秒），全量扫描要按「页数 × 30 秒」算；脚本能连上、能开始扫描，但**我没有跑完一次全量**，所以「跑完能更新」这一步未实测。
+
+### 11. 识海（mind_graph 注入，补齐 mind-graph）
+
+- 数据文件 `C:/dsd\dsh-data\state\mind_graph.json`，由 `C:/dsd\dsh-data\tools\memory.py` 维护（L1 识海）。
+- 每轮拿当前这句话去 `memory.py render` 召回，最多 600 字，塞进 `memory:mind`；同一句 20 秒内复用结果，不起第二次 python。
+- python、脚本、数据任一缺失就静默返回空串，绝不打断对话。实测 `dump` 16 节点、`render` 返回 471 字。
+- 开关 `injectMindGraph`；它和 `memory:recall` 是两套数据（SQLite 事实 vs 识海 json），内容可能重叠，介意就把其中一个关掉。
+
+### 12. 迁移与修库脚本
 
 | 脚本 | 作用 |
 |---|---|
