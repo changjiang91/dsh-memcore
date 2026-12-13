@@ -1340,7 +1340,7 @@ export function apply(ctx, rawConfig) {
           if (!existsSync(run)) return reply(res, 200, { ok: false, error: '找不到 scripts/sync-memes.mjs' })
           const log = join(cfg.dataDir, 'memes-sync.log')
           writeFileSync(log, `[${new Date().toISOString()}] 开始同步\n`, 'utf8')
-          const child = spawn(process.execPath, [run, '--dir', cfg.dataDir], {
+          const child = spawn(process.execPath, [run, '--dir', cfg.dataDir, '--pages', '5', '--page-size', '5'], {
             detached: true,
             stdio: ['ignore', 'ignore', 'ignore'],
             windowsHide: true,

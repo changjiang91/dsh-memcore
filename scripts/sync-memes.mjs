@@ -17,11 +17,21 @@
 import { existsSync, copyFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
+import https from 'node:https'
 import { DatabaseSync } from 'node:sqlite'
 
 const 参数 = process.argv.slice(2)
 const 试运行 = 参数.includes('--dry-run')
 const 只加新条 = 参数.includes('--no-existing')
+const 页数参数 = (() => {
+  const i = 参数.indexOf('--pages')
+  return i >= 0 ? Math.max(1, Number(参数[i + 1]) || 0) : 0
+})()
+// 站点对每页条数很敏感：limit=30 在国内网络会拖到 60–90 秒不返回，limit=5 只要 3–4 秒
+const 页大小参数 = (() => {
+  const i = 参数.indexOf('--page-size')
+  return i >= 0 ? Math.max(1, Math.min(30, Number(参数[i + 1]) || 5)) : 5
+})()
 const 目录参数 = (() => {
   const i = 参数.indexOf('--dir')
   return i >= 0 ? 参数[i + 1] : ''
@@ -117,24 +127,39 @@ const 等待 = (ms) => new Promise((r) => setTimeout(r, ms))
 async function 取JSON(路径, 重试 = 4) {
   for (let i = 0; i < 重试; i++) {
     try {
-      const res = await fetch(API + 路径, {
-        headers: { 'user-agent': 'dsh-memewiki-sync' },
-        signal: AbortSignal.timeout(20000),
-      })
-      if (res.status === 429 || res.status >= 500) {
+      // 站点在 Cloudflare/国内网络下 IPv6 会连不上，强制 IPv4；node 自带 fetch 的 10 秒连接超时也不够
+      const r = await 拉一次(API + 路径)
+      if (r.status === 429 || r.status >= 500) {
         const 等 = Math.min(15000, 1500 * 2 ** i)
-        console.log(`  ${res.status}，${(等 / 1000).toFixed(1)} 秒后重试（${i + 1}/${重试}）`)
+        console.log(`  ${r.status}，${(等 / 1000).toFixed(1)} 秒后重试（${i + 1}/${重试}）`)
         await 等待(等)
         continue
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      return await res.json()
+      if (r.status < 200 || r.status >= 300) throw new Error(`HTTP ${r.status}`)
+      return JSON.parse(r.text)
     } catch (e) {
       if (i === 重试 - 1) throw e
       await 等待(1500 * (i + 1))
     }
   }
   throw new Error('重试次数用尽')
+}
+
+function 拉一次(url) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'user-agent': 'dsh-memcore-sync' }, family: 4, timeout: 60000 }, (res) => {
+      let buf = ''
+      res.setEncoding('utf8')
+      res.on('data', (d) => {
+        buf += d
+      })
+      res.on('end', () => resolve({ status: res.statusCode || 0, text: buf }))
+    })
+    req.on('error', reject)
+    req.on('timeout', () => {
+      req.destroy(new Error('请求超时'))
+    })
+  })
 }
 
 /** 翻完全部公开词条列表 */
@@ -144,7 +169,7 @@ async function 扫列表() {
   let 页 = 0
   const 开始 = Date.now()
   for (;;) {
-    const 数据 = await 取JSON(`?limit=30&offset=${offset}`)
+    const 数据 = await 取JSON(`?limit=${页大小参数}&offset=${offset}`)
     const 条 = 数据.items || []
     if (!条.length) break
     for (const it of 条) 全部.push({ slug: it.slug, title: it.title, updated_at: it.updated_at })
@@ -154,6 +179,7 @@ async function 扫列表() {
       console.log(`  已翻 ${页} 页 / ${全部.length} 条（${((Date.now() - 开始) / 1000).toFixed(0)}s）`)
     }
     if (!数据.has_more) break
+    if (页数参数 && 页 >= 页数参数) break
     await 等待(120)
   }
   return 全部
@@ -184,7 +210,14 @@ const 截止 = 构建时间 ? Date.parse(构建时间.replace(' ', 'T')) : 0
 
 console.log(`本地词库 ${本地数} 条${构建时间 ? `，上次构建 ${构建时间}` : ''}`)
 console.log('扫描 cnmeme.wiki 公开词条列表…')
-const 站点 = await 扫列表()
+let 站点
+try {
+  站点 = await 扫列表()
+} catch (e) {
+  console.error('扫描失败（站点太慢或不通）：' + (e && e.message))
+  db.close()
+  process.exit(1)
+}
 console.log(`站点公开词条 ${站点.length} 条`)
 
 const 站点slug = new Set(站点.map((x) => x.slug))
@@ -203,6 +236,7 @@ for (const it of 站点) {
 const 下架 = 本地.filter((r) => !站点slug.has(r.slug)).map((r) => r.title)
 
 console.log(`新增 ${新增.length} 条，需更新 ${待更新.length} 条${下架.length ? `，站点已无 ${下架.length} 条（保留）` : ''}`)
+if (页数参数) console.log(`（限量模式：只比对前 ${页数参数} 页，每页 ${页大小参数} 条，不代表全站）`)
 if (!新增.length && !待更新.length) {
   console.log('已经是最新，不用改。')
   db.close()
