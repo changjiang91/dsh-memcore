@@ -46,6 +46,7 @@ const DEFAULTS = {
   diaryLimit: 2,
   recallLimit: 5,
   cacheMs: 20000, // 同一句话 20 秒内不重复算分
+  recallCueOnly: false, // Archeon 冷热分区：打开后话里没有线索词就不召回（默认关，怕漏掉“我内存多少”这类问题）
   memes: true,
   memesSource: '',
   jobs: {
@@ -79,6 +80,7 @@ function mergeConfig(raw) {
     cfg[k] = Math.max(1, Number(cfg[k]) || DEFAULTS[k])
   }
   cfg.importantMin = Math.max(0, Math.min(1, Number(cfg.importantMin) || DEFAULTS.importantMin))
+  cfg.recallCueOnly = cfg.recallCueOnly !== false
   return cfg
 }
 
@@ -278,6 +280,10 @@ export function apply(ctx, rawConfig) {
   }
 
   // ---------------------------------------------------------------- 注入二：按当前消息召回
+  /** 线索词：Archeon 做法——只有话里在指旧事时才去翻冷区 */
+  const CUE_RE =
+    /记得|还记得|上次|上回|以前|之前|那次|那天|当年|曾经|我们聊过|你说过|我说过|你说|老地方|前阵子|前几天|回忆|那时候|还是那个|老样子|又(?:是|来)/
+
   const buildRecall = (context) => {
     try {
       reload()
@@ -286,6 +292,7 @@ export function apply(ctx, rawConfig) {
       if (sid && gatedOff.has(sid)) return ''
       const query = (sid && queryOf.get(sid)) || ''
       if (!query) return ''
+      if (cfg.recallCueOnly && !CUE_RE.test(query)) return ''
       const rows = cachedRecall(sid, query)
       if (!rows.length) return ''
       const lines = rows.map((f) => `- [${dayOf(f.ts)}] ${clip(f.text, 220)}`).join('\n')
@@ -983,6 +990,7 @@ export function apply(ctx, rawConfig) {
         injectRecall: cfg.injectRecall,
         injectNudge: cfg.injectNudge,
         injectTodo: cfg.injectTodo,
+        recallCueOnly: cfg.recallCueOnly,
         autoCapture: cfg.autoCapture,
         coreChars: cfg.coreChars,
         recallChars: cfg.recallChars,
@@ -1109,6 +1117,49 @@ export function apply(ctx, rawConfig) {
           if (!memes?.ok) return reply(res, 200, { ok: false, rows: [] })
           if (!q) return reply(res, 200, { ok: true, count: memes.count(), rows: [] })
           return reply(res, 200, { ok: true, count: memes.count(), rows: memes.search(q, limit) })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/memes/feedback', async (req, res) => {
+        try {
+          const url = new URL(req.url || '', 'http://x')
+          if (req.method === 'GET') {
+            return reply(res, 200, { rows: memes?.recentFeedback ? memes.recentFeedback(10) : [] })
+          }
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const body = await bodyOf(req)
+          const title = String(body.title || '').trim()
+          if (!title) return reply(res, 400, { error: '缺少 title' })
+          const verdict = String(body.verdict || 'good')
+          const note = String(body.note || '').slice(0, 500)
+          const ok = memes?.feedback ? memes.feedback(title, verdict, note) : false
+          return reply(res, 200, { ok, title, verdict })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
+        }
+      })
+
+      route('/api/memory-core/consolidate', async (req, res) => {
+        try {
+          reload()
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          const s = store.stats()
+          const out = store.exportMarkdown()
+          let size = 0
+          try {
+            size = statSync(out).size
+          } catch {
+            size = 0
+          }
+          return reply(res, 200, {
+            ok: true,
+            stats: s,
+            path: out,
+            bytes: size,
+            text: `事实 ${s.facts} 条、日记 ${s.diary} 条、人格 ${s.persona} 条；已导出 ${out}（${(size / 1024).toFixed(0)} KB）`,
+          })
         } catch (error) {
           return reply(res, 500, { error: error?.message ?? String(error) })
         }
