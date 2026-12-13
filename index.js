@@ -1292,6 +1292,27 @@ export function apply(ctx, rawConfig) {
         }
       })
 
+      route('/api/memory-core/memes/update', async (req, res) => {
+        try {
+          if (req.method !== 'POST') return reply(res, 405, { error: 'method not allowed' })
+          if (!memes?.ok) return reply(res, 200, { ok: false, error: '梗词典没启用' })
+          const body = await bodyOf(req)
+          const title = String(body.title || '').trim()
+          if (!title) return reply(res, 400, { ok: false, error: '缺少 title' })
+          const r = memes.updateRow(title, {
+            summary: body.summary,
+            usage: body.usage,
+            tags: body.tags,
+            origin: body.origin,
+            other: body.other,
+            aliases: body.aliases,
+          })
+          return reply(res, r.ok ? 200 : 400, r)
+        } catch (error) {
+          return reply(res, 500, { ok: false, error: error?.message ?? String(error) })
+        }
+      })
+
       route('/api/memory-core/memes/site', async (req, res) => {
         try {
           if (!site) return reply(res, 200, { ok: false, connected: false, error: '梗词典没启用' })
