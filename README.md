@@ -130,7 +130,7 @@
 
 ### 11. 识海（mind_graph 注入，补齐 mind-graph）
 
-- 数据文件 `C:/dsd\dsh-data\state\mind_graph.json`，由 `C:/dsd\dsh-data\tools\memory.py` 维护（L1 识海）。
+- 数据文件在数据目录下的 `state/mind_graph.json`，由同目录 `tools/memory.py` 维护（L1 识海）。
 - 每轮拿当前这句话去 `memory.py render` 召回，最多 600 字，塞进 `memory:mind`；同一句 20 秒内复用结果，不起第二次 python。
 - python、脚本、数据任一缺失就静默返回空串，绝不打断对话。实测 `dump` 16 节点、`render` 返回 471 字。
 - 开关 `injectMindGraph`；它和 `memory:recall` 是两套数据（SQLite 事实 vs 识海 json），内容可能重叠，介意就把其中一个关掉。
@@ -154,7 +154,7 @@
 npm i dsh-memcore
 
 # 2) 让 DS 加载：profile 的 package.json 里加两处
-#    dependencies:  "dsh-memory-core": "file:C:/Users/<user>/.dsh/local-packages/dsh-memory-core"
+#    dependencies:  "dsh-memcore": "file:<你的本地包目录>"
 #    dsh.profile.bundles: 追加 "dsh-memory-core"
 
 # 3) patch 里开条目（cordis.patch.yml）

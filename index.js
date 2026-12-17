@@ -158,6 +158,23 @@ export function apply(ctx, rawConfig) {
   }
   ctx.logger?.info?.(`[memory-core] 就绪：${store.file}`)
 
+  // 人设镜像：面板改完顺手导出一份可读文件，方便备份和迁移；只写不读，读的还是库
+  const writePersonaMirror = () => {
+    try {
+      const rows = store.allPersona(20)
+      const lines = ['# 人设镜像（memory-core 自动生成，改这个文件不会生效，请到面板「人格」页改）', '']
+      for (const r of rows) {
+        if (!String(r.value ?? '').trim()) continue
+        lines.push(`## ${r.key}`, '', String(r.value).trim(), '')
+      }
+      writeFileSync(join(cfg.dataDir, 'persona.md'), lines.join('\n'), 'utf8')
+      return true
+    } catch (error) {
+      warn(`人设镜像写失败：${error?.message ?? error}`)
+      return false
+    }
+  }
+
   // 启动时把还留在 md 里的记忆（soul-md / .memory / 鲸的两本日记）增量收进库，重复不会长第二份
   try {
     const ingested = ingestExternal(store)
@@ -1463,11 +1480,32 @@ export function apply(ctx, rawConfig) {
       route('/api/memory-core/persona', async (req, res) => {
         try {
           reload()
-          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
-          const url = new URL(req.url || '', 'http://x')
-          const limit = Math.min(100, Number(url.searchParams.get('limit')) || 20)
-          const rows = store.allPersona(limit)
-          return reply(res, 200, { rows: rows.map((r) => ({ key: r.key, value: r.value, ts: r.ts })) })
+          if (req.method === 'GET') {
+            const url = new URL(req.url || '', 'http://x')
+            const limit = Math.min(100, Number(url.searchParams.get('limit')) || 20)
+            const rows = store.allPersona(limit)
+            return reply(res, 200, { rows: rows.map((r) => ({ key: r.key, value: r.value, ts: r.ts })) })
+          }
+          if (req.method !== 'POST' && req.method !== 'DELETE') return reply(res, 405, { error: 'method not allowed' })
+          // 面板写入人设：直接落到 persona 表，下一次组装 system prompt 就生效（buildPersona 读的是这张表）
+          const body = await bodyOf(req)
+          const key = String(body.key ?? '').trim()
+          const action = String(body.action || (req.method === 'DELETE' ? 'delete' : 'set'))
+          if (!key) return reply(res, 400, { error: 'key 不能为空' })
+          if (key.length > 48) return reply(res, 400, { error: 'key 最长 48 个字符' })
+          if (!/^[\p{L}\p{N}_:.\-]+$/u.test(key)) return reply(res, 400, { error: 'key 只能用文字、数字和 _ : . -' })
+          if (action === 'delete') {
+            if (typeof store.deletePersona === 'function') store.deletePersona(key)
+            else store.setPersona(key, '')
+            writePersonaMirror()
+            return reply(res, 200, { ok: true, key })
+          }
+          const value = String(body.value ?? '')
+          if (!value.trim()) return reply(res, 400, { error: '内容不能为空' })
+          if (value.length > 8000) return reply(res, 400, { error: '内容最长 8000 字' })
+          store.setPersona(key, value)
+          writePersonaMirror()
+          return reply(res, 200, { ok: true, key, chars: value.length })
         } catch (error) {
           return reply(res, 500, { error: error?.message ?? String(error) })
         }
