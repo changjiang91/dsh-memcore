@@ -194,7 +194,20 @@ npm i dsh-memcore
 
 ---
 
-## 五、已知边界（别当成 bug）
+## 五、面板接口的安全栅栏
+
+`/api/memory-core/*` 是插件的 HTTP 面板接口，它只负责业务，不做鉴权 —— 鉴权交给宿主 DSH 的 `connection` 服务：每个请求先过 `connection.requestRejection(req)`。
+
+- Host/Origin 不在回环、绑定地址或 `trustedHosts` 里 → `403`；
+- 没有有效登录态的 Peer → `401`；
+- `connection` 服务缺失或抛错 → `503`，**fail-closed**，不会因为服务不可用而放行；
+- 回环地址（`127.0.0.1` / `localhost` / `[::1]`）走快速通道，但仍要过登录态检查。
+
+逻辑在 `lib/trust-fence.js`，单元测试在 `tests/trust-fence.test.mjs`（`node --test tests/trust-fence.test.mjs`）。
+
+---
+
+## 六、已知边界（别当成 bug）
 
 - `auto` 模式需要 headless profile 有可用的 LLM 凭据，没有就退回 `remind`。
 - `recallCueOnly` 打开会漏掉「没有线索词的旧事提问」，默认关。
@@ -204,7 +217,7 @@ npm i dsh-memcore
 
 ---
 
-## 六、和旧插件的关系
+## 七、和旧插件的关系
 
 | 旧插件 | 现在 |
 |---|---|

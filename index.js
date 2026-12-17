@@ -25,6 +25,7 @@ import { ingestExternal } from './lib/ingest.js'
 import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
 import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
 import { clip, dayOf } from './lib/text.js'
+import { createTrustFence } from './lib/trust-fence.js'
 
 export const name = 'dsh-memory-core'
 export const inject = ['systemPrompt', 'tools']
@@ -1141,7 +1142,7 @@ export function apply(ctx, rawConfig) {
   // ---------------------------------------------------------------- 浏览器面板用的 HTTP 接口
   try {
     if (typeof ctx.inject !== 'function') throw new Error('没有 inject 服务')
-    ctx.inject(['webServer'], (webCtx) => {
+    ctx.inject(['webServer', 'connection'], (webCtx) => {
       const reply = (res, code, obj) => {
         res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' })
         res.end(JSON.stringify(obj))
@@ -1152,8 +1153,14 @@ export function apply(ctx, rawConfig) {
         const text = Buffer.concat(chunks).toString('utf8')
         return text ? JSON.parse(text) : {}
       }
+      // 所有面板接口先过信任栅栏：Host/Origin 校验 + 登录态校验，缺失服务时 fail-closed
+      const rejected = createTrustFence(webCtx, { reply })
       const route = (path, handler) => {
-        const dispose = webCtx.webServer.register({ kind: 'exact', path, handler })
+        const guarded = async (req, res) => {
+          if (rejected(req, res)) return
+          return handler(req, res)
+        }
+        const dispose = webCtx.webServer.register({ kind: 'exact', path, handler: guarded })
         webCtx.effect(() => dispose, `memory-core route ${path}`)
       }
       const settingsOf = () => ({
