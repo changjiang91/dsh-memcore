@@ -1,7 +1,7 @@
 {
   "name": "dsh-memcore",
-  "version": "0.2.6",
-  "description": "统一记忆内核：事实/日记/人格/梗词典收进一个库，4 段预算注入 + 10 个工具 + 7 页设置面板 + 定时提醒写日记 + 关系图与 Markdown 导出，替代散装的 5 个记忆插件。",
+  "version": "0.2.7",
+  "description": "统一记忆内核：SQLite 事件库 + 预算注入 + remember/recall/forget/consolidate + 日记与人格 + 关系图 + 梗词典 + 设置面板，替代散装的多个记忆插件。",
   "license": "MIT",
   "type": "module",
   "main": "index.js",
@@ -17,7 +17,8 @@
     "skills",
     "scripts",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "tests"
   ],
   "dsh": {
     "bundle": {
@@ -44,22 +45,16 @@
     "memory",
     "记忆"
   ],
-  "author": {
-    "name": "changjiang91",
-    "email": "changjiang91@users.noreply.github.com"
-  },
-  "homepage": "https://github.com/changjiang91/dsh-memcore#readme",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/changjiang91/dsh-memcore.git"
   },
+  "homepage": "https://github.com/changjiang91/dsh-memcore#readme",
   "bugs": {
     "url": "https://github.com/changjiang91/dsh-memcore/issues"
+  },
+  "author": {
+    "name": "changjiang91",
+    "email": "changjiang91@users.noreply.github.com"
   }
 }
-
-
-
-
-
-

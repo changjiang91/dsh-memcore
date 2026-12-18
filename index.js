@@ -1,5 +1,5 @@
 /**
- * dsh-memory-core —— 统一记忆内核（DSH 插件）
+ * dsh-memcore —— 统一记忆内核（DSH 插件）
  * ============================================================================
  * 一张 SQLite 表装下：事实 / 日记 / 人格；一个注入器按预算拼上下文；
  * 一组工具让模型自己记、自己查、自己删、自己整理。
@@ -27,7 +27,7 @@ import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './
 import { clip, dayOf } from './lib/text.js'
 import { createTrustFence } from './lib/trust-fence.js'
 
-export const name = 'dsh-memory-core'
+export const name = 'dsh-memcore'
 export const inject = ['systemPrompt', 'tools']
 
 const DEFAULTS = {
@@ -1128,7 +1128,7 @@ export function apply(ctx, rawConfig) {
         whenToUse:
           '用户说“记住/忘掉/你还记得”、学到关于主人或自身的持久偏好与决定、想回顾最近发生的事、要查梗、要体检或导出记忆时。',
         content,
-        source: 'dsh-memory-core',
+        source: 'dsh-memcore',
         resourceBase: { kind: 'directory', path: cfg.dataDir },
       })
       return () => {

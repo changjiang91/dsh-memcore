@@ -1,7 +1,7 @@
-# dsh-memcore / dsh-memory-core
+# dsh-memcore / dsh-memcore
 
 > DeepSeek Harness（DSH）的统一记忆内核插件。
-> npm 包名 `dsh-memcore`，本机安装目录仍叫 `dsh-memory-core`，两者是同一份代码。
+> npm 包名 `dsh-memcore`，本机安装目录仍叫 `dsh-memcore`，两者是同一份代码。
 
 把原来散在 5 个插件里的记忆能力收进一个 SQLite 库：**事实、日记、人格、关系图、梗词典**都在里面，配一套工具让模型自己记/查/删，配一块设置面板让人能看、能改、能导出。
 
@@ -131,6 +131,7 @@
 ### 11. 识海（mind_graph 注入，补齐 mind-graph）
 
 - 数据文件在数据目录下的 `state/mind_graph.json`，由同目录 `tools/memory.py` 维护（L1 识海）。
+- python 和 `memory.py` 的实际位置不用写死在代码里：默认按 `~/.dsh/dsh-runtimes/...` 与 `~/.dsh/dsh-data/tools/memory.py` 推导，想指定就在 `~/.dsh/memory-core.local.json` 里写 `{"python": "...", "script": "..."}`（该文件不随包发布）。
 - 每轮拿当前这句话去 `memory.py render` 召回，最多 600 字，塞进 `memory:mind`；同一句 20 秒内复用结果，不起第二次 python。
 - python、脚本、数据任一缺失就静默返回空串，绝不打断对话。实测 `dump` 16 节点、`render` 返回 471 字。
 - 开关 `injectMindGraph`；它和 `memory:recall` 是两套数据（SQLite 事实 vs 识海 json），内容可能重叠，介意就把其中一个关掉。
@@ -155,14 +156,14 @@ npm i dsh-memcore
 
 # 2) 让 DS 加载：profile 的 package.json 里加两处
 #    dependencies:  "dsh-memcore": "file:<你的本地包目录>"
-#    dsh.profile.bundles: 追加 "dsh-memory-core"
+#    dsh.profile.bundles: 追加 "dsh-memcore"
 
 # 3) patch 里开条目（cordis.patch.yml）
 ```
 
 ```yaml
 - id: memory-core
-  name: dsh-memory-core
+  name: dsh-memcore
   config:
     enabled: true
     autoCapture: true
@@ -206,7 +207,6 @@ npm i dsh-memcore
 逻辑在 `lib/trust-fence.js`，单元测试在 `tests/trust-fence.test.mjs`（`node --test tests/trust-fence.test.mjs`）。
 
 ---
-
 ## 六、已知边界（别当成 bug）
 
 - `auto` 模式需要 headless profile 有可用的 LLM 凭据，没有就退回 `remind`。
