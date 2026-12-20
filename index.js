@@ -22,6 +22,7 @@ import { extractQuery, extractTeach, renderEntry, teachHint, toneHint, RULES } f
 import { MindGraph } from './lib/mind-graph.js'
 import { MemeSite } from './lib/memes-site.js'
 import { ingestExternal } from './lib/ingest.js'
+import { discoverChatDb, readChatRecords, searchChatRecords, renderChat } from './lib/chatlog.js'
 import { startScheduler, runDiaryOnce, runDistillOnce } from './lib/jobs.js'
 import { insights, timeline, growth, checkup, writeGraph, exportGraph } from './lib/report.js'
 import { clip, dayOf } from './lib/text.js'
@@ -61,6 +62,12 @@ const DEFAULTS = {
   memesToneDegree: 0,
   memesContact: '', // 连梗维基时用的联系方式（只用于领凭证，不公开）
   injectMindGraph: true, // 识海（mind_graph.json）按线索召回
+  chatlog: true, // 从 QQ 协议端的消息库汇入聊天记录（含自己发的话）
+  chatlogDb: '', // 消息库路径，留空自动找 SnowLuma 的
+  chatlogDays: 180, // 只保留最近多少天的聊天，更早的自动清掉
+  chatlogAutoSync: true, // 插件启动时增量同步一次
+  chatlogInject: true, // 把今天最近的几句对话放进上下文，避免接不上话
+  chatlogInjectChars: 700,
   jobs: {
     enabled: true,
     diaryAt: '23:50',
@@ -208,6 +215,76 @@ export function apply(ctx, rawConfig) {
     }
   } catch (error) {
     warn(`外部记忆汇入失败：${error?.message ?? error}`)
+  }
+
+  // ---------------------------------------------------------------- 聊天记录汇入
+  /**
+   * 把 QQ 协议端（SnowLuma）消息库里的对话搬进记忆库。
+   * full=true 从头全量扫（首次用）；否则从库里最新时间往后增量。
+   * 倒着分页翻，避免一次性读几万条进内存。
+   */
+  const syncChat = ({ full = false, days = 0, batch = 2000, maxBatches = 40 } = {}) => {
+    const dbFile = discoverChatDb(cfg.chatlogDb)
+    if (!dbFile) return { ok: false, reason: '没找到消息库 messages.db', added: 0, scanned: 0, dup: 0, trimmed: 0 }
+    const keepDays = Math.max(1, Number(days) || Number(cfg.chatlogDays) || 180)
+    let added = 0
+    let dup = 0
+    let scanned = 0
+
+    if (full) {
+      let before = 0
+      for (let i = 0; i < maxBatches; i += 1) {
+        const rows = readChatRecords(dbFile, { before, limit: batch })
+        if (!rows.length) break
+        scanned += rows.length
+        const res = store.addChatMany(rows)
+        added += res.added
+        dup += res.dup
+        // 用这批里最早的一条当下一页游标；游标不动就说明翻到头了
+        const next = rows[0].ts
+        if (!(next > 0) || next === before) break
+        before = next
+      }
+    } else {
+      const since = store.lastChatTs() || Date.now() - keepDays * 86400000
+      const rows = readChatRecords(dbFile, { since, limit: batch * 2 })
+      scanned = rows.length
+      const res = store.addChatMany(rows)
+      added = res.added
+      dup = res.dup
+    }
+
+    const trimmed = store.trimChat(keepDays)
+    return { ok: true, file: dbFile, added, dup, scanned, trimmed }
+  }
+
+  if (cfg.chatlog) {
+    if (cfg.chatlogAutoSync) {
+      // 首次全量可能有几万条、要十几秒，放延迟里跑，别拖慢插件加载
+      setTimeout(() => {
+        try {
+          const first = !store.metaGet('chat:initialized')
+          const r = syncChat({ full: first, maxBatches: 60 })
+          if (!r.ok) warn(`聊天记录汇入跳过：${r.reason}`)
+          else {
+            if (first) store.metaSet('chat:initialized', '1')
+            if (r.added) {
+              ctx.logger?.info?.(
+                `[memory-core] 聊天记录汇入：+${r.added} 条（扫 ${r.scanned}，去重 ${r.dup}）`,
+              )
+            }
+          }
+        } catch (error) {
+          warn(`聊天记录汇入失败：${error?.message ?? error}`)
+        }
+      }, 5000)
+    }
+    try {
+      const s = store.chatStats()
+      if (s.total) ctx.logger?.info?.(`[memory-core] 聊天库：${s.total} 条（其中自己说的 ${s.self} 条）`)
+    } catch {
+      /* 统计失败不影响启动 */
+    }
   }
 
   /** 梗词典（合并自 dsh-memewiki），库复制到自己目录，读不动原包 */
@@ -495,6 +572,39 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ---------------------------------------------------------------- 注入六：最近说过的几句
+  const buildChat = () => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.chatlog || !cfg.chatlogInject) return ''
+      const cap = Math.max(120, Number(cfg.chatlogInjectChars) || 700)
+      const now = Date.now()
+      const fresh = store.recentChat(12).filter((r) => now - Number(r.ts) < 6 * 3600 * 1000)
+      if (fresh.length) {
+        const text = renderChat(fresh.slice().reverse(), { maxChars: cap })
+        if (!text) return ''
+        return [
+          '【最近说过的几句】',
+          text,
+          '（这是最近几轮对话的原文，包含你自己说过的话。接话、回忆、认账时以这里为准，别把说过的当成没说过。）',
+        ].join('\n')
+      }
+      // 最近没人接话时，至少让你记得自己上次说过什么
+      const mine = store.recentChat(5, { selfOnly: true })
+      if (!mine.length) return ''
+      const text = renderChat(mine.slice().reverse(), { maxChars: cap })
+      if (!text) return ''
+      return [
+        '【你上次说过的话】',
+        text,
+        '（最近没人接话，这几条是你自己以前说的。别重复同样的话，也别否认自己说过。）',
+      ].join('\n')
+    } catch (error) {
+      warn(`对话注入失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
   ctx.effect(
     () =>
       ctx.systemPrompt.section({
@@ -570,6 +680,17 @@ export function apply(ctx, rawConfig) {
         text: buildMind,
       }),
     'memory-core: mind graph section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:chat',
+        order: 306,
+        interpolate: false,
+        text: buildChat,
+      }),
+    'memory-core: recent chat section',
   )
 
   // ---------------------------------------------------------------- 工具
@@ -742,6 +863,104 @@ export function apply(ctx, rawConfig) {
         }
       }
     }, 'memory-core: consolidate tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_chat',
+          description:
+            '查聊天记录，包含你自己说过的话。想弄清“我之前是不是说过”“谁提过这件事”“昨天都聊了啥”时用。不传 query 就按时间返回最近的。',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: '关键词；留空则按时间倒序返回最近的' },
+              days: { type: 'number', description: '只看最近几天，默认 7' },
+              limit: { type: 'number', description: '最多返回几条，默认 30' },
+              selfOnly: { type: 'boolean', description: '只查你自己说过的话' },
+            },
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              if (!cfg.chatlog) return { text: '聊天记录功能已关闭' }
+              const limit = Math.min(100, Number(args?.limit) || 30)
+              const kw = String(args?.query || '').trim()
+              const selfOnly = args?.selfOnly === true
+              let rows
+              if (kw) {
+                rows = store.searchChat(kw, limit)
+                if (selfOnly) rows = rows.filter((r) => Number(r.self) === 1)
+              } else {
+                rows = store.recentChat(limit, { days: Number(args?.days) || 7, selfOnly })
+              }
+              let s = { total: 0, self: 0 }
+              try {
+                s = store.chatStats()
+              } catch {
+                /* 统计失败不影响返回 */
+              }
+              if (!rows.length) {
+                return {
+                  text: s.total
+                    ? `库里共 ${s.total} 条聊天，但没匹配到你要的。`
+                    : '聊天库里还没有记录（可能是消息库没接上，或者插件还没同步过）。',
+                }
+              }
+              const body = renderChat(rows.slice().reverse(), { maxChars: 4000 })
+              return { text: `共 ${s.total} 条聊天（其中自己说的 ${s.self} 条）。查到 ${rows.length} 条：\n${body}` }
+            } catch (error) {
+              return { text: `查聊天失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_chat',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: chat tool')
+
+    ctx.effect(() => {
+      const dispose = reg(
+        {
+          name: 'memory_sync_chat',
+          description:
+            '把 QQ 消息库里的新对话同步进记忆库（启动时本来会自动同步，这个用于手动补一次，比如刚聊完想立刻记下来）。',
+          parameters: {
+            type: 'object',
+            properties: {
+              full: { type: 'boolean', description: '从头全量重扫一遍；默认 false，只同步新的' },
+              days: { type: 'number', description: '保留最近多少天，默认按配置（180）' },
+            },
+            additionalProperties: false,
+          },
+          output: TEXT_OUT,
+          execute: async (args) => {
+            try {
+              const r = syncChat({ full: args?.full === true, days: Number(args?.days) || 0 })
+              if (!r.ok) return { text: `没同步：${r.reason}` }
+              const tail = r.trimmed ? `，清理旧记录 ${r.trimmed} 条` : ''
+              return { text: `同步完成：新增 ${r.added} 条，重复 ${r.dup} 条，扫描 ${r.scanned} 条${tail}` }
+            } catch (error) {
+              return { text: `同步失败：${error?.message ?? error}` }
+            }
+          },
+        },
+        'memory_sync_chat',
+      )
+      return () => {
+        try {
+          dispose?.()
+        } catch {
+          /* 忽略 */
+        }
+      }
+    }, 'memory-core: sync chat tool')
 
     ctx.effect(() => {
       const dispose = reg(

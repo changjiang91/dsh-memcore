@@ -32,6 +32,7 @@
 | 主动提一句 | `memory:nudge` | 302 | 召回里重要度 ≥0.85 的，允许模型顺口提一句；接不上就不提 | `injectNudge` |
 | 今天的小事 | `memory:todo` | 303 | 到点没写日记/没蒸馏时，轻轻提醒模型去做（详见第 5 节） | `injectTodo` |
 | 识海旧事 | `memory:mind` | 305 | 拿当前这句话去 `mind_graph.json` 召回旧事（第 11 节） | `injectMindGraph` |
+| 最近说过的几句 | `memory:chat` | 306 | 把聊天记录里最近 6 小时内的对话原文（含**它自己说过的话**）注进来；没人说话时退回「你上次说过的话」（第 13 节） | `chatlogInject` |
 | 梗自动预查 | `memory:memes` | 950 | 像在问梗时先把词条查好塞进来（第 10 节） | `injectMemes` |
 
 每段都有独立字符预算（`coreChars` / `recallChars` / `nudgeChars`），超了截断，不会把上下文挤爆。
@@ -52,6 +53,8 @@
 | `memory_consolidate` | 统计事实/日记/人格数量，并重新生成可读的 `memory.md` |
 | `memory_insights` | 一句话说清库里现在有什么：多少条、最在意的是什么、最近动过什么 |
 | `memory_timeline` | 按时间倒序拉最近 N 条，附一份「成长」概览 |
+| `memory_chat` | 查聊天记录：`query` 关键词全文检索 / 不限就按时间倒序；`days` 限定天数、`limit` 条数、`selfOnly` 只看自己说的 |
+| `memory_sync_chat` | 立刻同步一次聊天记录：`full` 全量重扫、`days` 指定天数范围 |
 | `memory_graph` | 生成/刷新 `graph.html` 关系图，返回文件位置 |
 | `meme_search` | 查梗词典（6792 条中文网络梗），两段式：先按标题/别名精确命中，不够再按正文模糊补 |
 | `meme_feedback` | 给梗词条打反馈：good / bad / refine / missing，可带一句补充说明 |
@@ -146,6 +149,61 @@
 | `scripts/sync-memes.mjs` | 词库增量同步（见上） |
 | `skills/memory.md` | 给模型的技能说明：什么时候该记、该查、该删 |
 
+### 13. 聊天记录汇入（解决「说完就忘」）
+
+**为什么要有**：以前只记「事」，不记「话」。QQ 上它自己说过的内容全在 SnowLuma 的消息库里，插件一行都不读，于是出现「它发给我的话，它自己不知道」「同一个梗反复说」「刚认过的账回头不认」。
+
+**数据从哪来**：自动发现 SnowLuma 的消息库，多账号时取最新那份：
+
+```
+<SnowLuma>/app/data/<QQ号>/messages.db
+```
+
+也可以手动指定：配置项 `chatlogDb`（绝对路径）。
+
+**读出来是什么**：
+
+| 字段 | 说明 |
+|---|---|
+| `kind` | `group` 群聊 / `private` 私聊 |
+| `conv` / `conv_id` | 群名或对方昵称 / 会话 ID |
+| `who` | 说话的人 |
+| `self` | 是不是**它自己**说的 |
+| `text` | 正文，CQ 码和消息段压成 `[图片]` `[语音]` 这类占位，正文截 400 字 |
+
+「自己说的」判定：群聊看 `user_id === self_id`，私聊看 `private_direction === 1`（1 = 发出，0 = 收到）。
+
+**存在哪**：同一个 `memory.db` 里新建 `chat` 表（`ts` 倒序索引、`self` 索引、`day` 索引），靠 `hash` 唯一约束去重，同一批重复灌不会长胖。
+
+**怎么用**：
+
+1. **注入** `memory:chat`（order 306）：取最近 6 小时内最多 12 条原文，预算 `chatlogInjectChars`（默认 700 字）。窗口里没人说话时，退回注入「你上次说过的话」——最近 5 条它自己说的，避免它否认自己说过。
+2. **工具**：`memory_chat` 查历史（支持关键词、按天、只看自己说的），`memory_sync_chat` 手动同步。
+3. **日记素材**：`runDiaryOnce` 优先用库里的聊天记录当素材（`chatMaterialsFromStore`，最多 3500 字），不再只依赖 SnowLuma 那几行启动日志。这样 `remind` 模式下模型写日记时，手里真的有话可写。
+
+**同步策略**：
+
+- 启动 5 秒后自动跑一次（延迟是为了不拖慢插件加载）；首次全量、之后只补增量。
+- 全量按 2000 条一批倒着翻，靠「这批最早的时间戳」当游标，游标不前进就停，最多 60 批（12 万条）。
+- 实测本机 5.5 万条扫描约 11 秒，入库 54870 条（差的是纯图片/通知类无正文事件，正常）；重复跑第二次新增 0 条。
+
+**配置项**：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `chatlog` | `true` | 总开关 |
+| `chatlogDb` | `''` | 手动指定消息库路径，留空自动找 |
+| `chatlogDays` | `180` | 增量同步往回看多少天 |
+| `chatlogAutoSync` | `true` | 启动时自动同步 |
+| `chatlogInject` | `true` | 是否注入「最近说过的几句」 |
+| `chatlogInjectChars` | `700` | 注入预算 |
+
+**边界**：
+
+- 只读，绝不写 SnowLuma 的库。
+- 消息库里没有正文的（纯图、纯语音、系统通知）会被跳过，所以入库数会略少于总条数。
+- 消息库不存在或路径变了，静默跳过，不影响对话。
+
 ---
 
 ## 三、安装
@@ -183,7 +241,7 @@ npm i dsh-memcore
 
 ```
 ~/.dsh/memory-core/
-  memory.db          事实 / 日记 / 人格 / meta（SQLite）
+  memory.db          事实 / 日记 / 人格 / 聊天记录 / meta（SQLite）
   memory.md          人可读导出（consolidate 生成）
   memes.db           梗词典 6792 条 + memes_feedback
   config.json        热配置（覆盖 patch 默认值）
@@ -191,7 +249,7 @@ npm i dsh-memcore
   graph.html         关系图
 ```
 
-表结构：`facts(id, ts, text, kind, importance, tags, hash)`、`diary(id, ts, day, text, tags)`、`persona(key, value, ts)`、`meta(key, v)`、`memes(title, slug, tags, usage, origin, other, summary, aliases)`、`memes_feedback(id, ts, title, verdict, note)`。
+表结构：`facts(id, ts, text, kind, importance, tags, hash)`、`diary(id, ts, day, text, tags)`、`persona(key, value, ts)`、`meta(key, v)`、`chat(id, ts, day, kind, conv, conv_id, who, self, text, hash)`、`memes(title, slug, tags, usage, origin, other, summary, aliases)`、`memes_feedback(id, ts, title, verdict, note)`。
 
 ---
 
