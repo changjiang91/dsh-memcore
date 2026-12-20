@@ -109,7 +109,7 @@
 
 - **去重**：事实、日记都靠内容 hash 唯一约束，同一段重复跑不会长出第二份；重复时接口如实返回 `factsDup / diaryDup`，不谎报成功。人设卡按文本比对，内容没变就不重写。
 - **不覆盖**：人格（self / owner）只在库里没有时才补，不会把蒸馏好的自述冲掉；人设卡单独占 `soul:` 键，也不碰这两个键。
-- **人设卡不重复注入**：`soul:` 前缀的内容只入库供查看/导出，不参与提示词注入（那张卡本来由 soul-md 自己注入上下文），避免同一张卡塞两遍。
+- **人设卡会注入，但和说人话插件互斥**：`soul:` 前缀的卡（当前是 `soul:大肥鱼`，3002 字）整张注入 `memory:persona`，不截断，后面再跟 `owner` 前 500 字的【主人档案】。但只要装了 `dsh-plain-talk` 并且它选用了自带人设（`~/.dsh/plain-talk.json` 里 `persona` 不是 `none`），这里就自动让位——只注入【主人档案】，不注入成长卡，免得「本鱼 / 哼、呜」和「本小姐 / 好呀好呀」两套自称同时进提示词、模型只能折中。把那边切回「不用人设」，这张卡立刻恢复。判定在每次组装提示词时现读文件，改完不用重启。
 - **触发时机**：插件启动时自动跑一次；面板概览的「汇入外部 md」按钮；`POST /api/memory-core/sync`；命令行 `node scripts/import.mjs --apply`。
 - **边界**：这是单向汇入，源文件仍由 soul-md / bili-whale 自己写，本插件只负责收进来读；不做反向写回，避免两边互相覆盖。改人设卡仍去 patch 里改，下次汇入会自动更新库里的副本。
 
@@ -195,19 +195,7 @@ npm i dsh-memcore
 
 ---
 
-## 五、面板接口的安全栅栏
-
-`/api/memory-core/*` 是插件的 HTTP 面板接口，它只负责业务，不做鉴权 —— 鉴权交给宿主 DSH 的 `connection` 服务：每个请求先过 `connection.requestRejection(req)`。
-
-- Host/Origin 不在回环、绑定地址或 `trustedHosts` 里 → `403`；
-- 没有有效登录态的 Peer → `401`；
-- `connection` 服务缺失或抛错 → `503`，**fail-closed**，不会因为服务不可用而放行；
-- 回环地址（`127.0.0.1` / `localhost` / `[::1]`）走快速通道，但仍要过登录态检查。
-
-逻辑在 `lib/trust-fence.js`，单元测试在 `tests/trust-fence.test.mjs`（`node --test tests/trust-fence.test.mjs`）。
-
----
-## 六、已知边界（别当成 bug）
+## 五、已知边界（别当成 bug）
 
 - `auto` 模式需要 headless profile 有可用的 LLM 凭据，没有就退回 `remind`。
 - `recallCueOnly` 打开会漏掉「没有线索词的旧事提问」，默认关。
@@ -217,7 +205,7 @@ npm i dsh-memcore
 
 ---
 
-## 七、和旧插件的关系
+## 六、和旧插件的关系
 
 | 旧插件 | 现在 |
 |---|---|

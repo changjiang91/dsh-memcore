@@ -80,6 +80,29 @@ function clipAtLine(text, limit) {
   return (at > limit * 0.6 ? cut.slice(0, at) : cut) + '…'
 }
 
+/**
+ * 说人话插件（dsh-plain-talk）当前选中的是哪套人设。
+ * 返回 null 表示它没接管说话风格：没装、被禁用、或者选的是「不使用」。
+ * 只读它的覆盖层文件，不 import 它的模块，避免两个插件互相依赖。
+ */
+function plainTalkPersona() {
+  try {
+    const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+    const file = join(home, 'plain-talk.json')
+    if (!existsSync(file)) return null
+    const raw = JSON.parse(readFileSync(file, 'utf8'))
+    if (raw && raw.enabled === false) return null
+    const id = String(raw?.persona ?? 'none').trim()
+    if (!id || id === 'none' || id === 'off') return null
+    return id
+  } catch {
+    return null
+  }
+}
+
+// 人设来源变了才写一行日志，别每轮刷屏
+let lastPersonaMode = ''
+
 function mergeConfig(raw) {
   const cfg = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) }
   const home = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -339,10 +362,22 @@ export function apply(ctx, rawConfig) {
       const rows = store.allPersona(8)
       const souls = rows.filter((p) => String(p.key).startsWith('soul:'))
       const others = rows.filter((p) => !String(p.key).startsWith('soul:'))
+      const owner = others.find((p) => p.key === 'owner')
+      const ownerPart = owner ? `【主人档案】\n${clipAtLine(owner.value, 500)}` : ''
+      // 互斥：说人话插件选中了人设，说话风格就归它管，这里不再注入成长卡。
+      // 否则「本鱼 / 哼、呜」和「本小姐 / 好呀好呀」两套自称同时进提示词，模型只能折中。
+      const takenOver = plainTalkPersona()
+      const mode = takenOver || (souls.length ? souls[0].key : others.length ? 'self' : 'none')
+      if (mode !== lastPersonaMode) {
+        lastPersonaMode = mode
+        ctx.logger?.info?.(
+          `[memory-core] 人设来源：${mode}${takenOver ? '（记忆卡让位，只留主人档案）' : ''}`,
+        )
+      }
+      if (takenOver) return ownerPart
       if (souls.length) {
         const head = `【人设】\n${souls[0].value}`
-        const owner = others.find((p) => p.key === 'owner')
-        return owner ? `${head}\n\n【主人档案】\n${clipAtLine(owner.value, 500)}` : head
+        return ownerPart ? `${head}\n\n${ownerPart}` : head
       }
       if (!others.length) return ''
       return `【人格底色】\n${others.map((p) => `- ${p.key}：${clipAtLine(p.value, 260)}`).join('\n')}`
