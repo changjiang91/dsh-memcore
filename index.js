@@ -66,6 +66,8 @@ const DEFAULTS = {
   chatlogDb: '', // 消息库路径，留空自动找 SnowLuma 的
   chatlogDays: 180, // 只保留最近多少天的聊天，更早的自动清掉
   chatlogAutoSync: true, // 插件启动时增量同步一次
+  chatlogMode: 'all', // all=全都记 / private=只记私聊 / exclude=记但排除名单里的群 / include=只记名单里的群（私聊照记）
+  chatlogGroups: [], // 群名单：群号或群名，一行一个
   chatlogInject: true, // 把今天最近的几句对话放进上下文，避免接不上话
   chatlogInjectChars: 700,
   jobs: {
@@ -218,6 +220,29 @@ export function apply(ctx, rawConfig) {
   }
 
   // ---------------------------------------------------------------- 聊天记录汇入
+  // 群过滤：把 cfg.chatlogMode / cfg.chatlogGroups 翻译成「这条消息要不要抄」
+  const chatGroupList = () => {
+    const raw = cfg.chatlogGroups
+    const arr = Array.isArray(raw) ? raw : String(raw || '').split(/[\n,，]/)
+    return arr.map((s) => String(s).trim()).filter(Boolean)
+  }
+
+  /** 一条消息该不该进记忆。kind 只有 group / private 两种。 */
+  const chatRowAllowed = (row) => {
+    const mode = String(cfg.chatlogMode || 'all')
+    if (mode === 'private') return row.kind !== 'group'
+    if (mode === 'all') return true
+    const list = chatGroupList()
+    if (!list.length) return mode === 'include' ? row.kind !== 'group' : true
+    const hit = list.some((x) => {
+      const key = String(x)
+      return String(row.convId || '') === key || String(row.conv || '').includes(key)
+    })
+    if (mode === 'exclude') return !(row.kind === 'group' && hit)
+    if (mode === 'include') return row.kind !== 'group' || hit
+    return true
+  }
+
   /**
    * 把 QQ 协议端（SnowLuma）消息库里的对话搬进记忆库。
    * full=true 从头全量扫（首次用）；否则从库里最新时间往后增量。
@@ -237,7 +262,7 @@ export function apply(ctx, rawConfig) {
         const rows = readChatRecords(dbFile, { before, limit: batch })
         if (!rows.length) break
         scanned += rows.length
-        const res = store.addChatMany(rows)
+        const res = store.addChatMany(rows.filter(chatRowAllowed))
         added += res.added
         dup += res.dup
         // 用这批里最早的一条当下一页游标；游标不动就说明翻到头了
@@ -249,7 +274,7 @@ export function apply(ctx, rawConfig) {
       const since = store.lastChatTs() || Date.now() - keepDays * 86400000
       const rows = readChatRecords(dbFile, { since, limit: batch * 2 })
       scanned = rows.length
-      const res = store.addChatMany(rows)
+      const res = store.addChatMany(rows.filter(chatRowAllowed))
       added = res.added
       dup = res.dup
     }
@@ -1446,6 +1471,9 @@ export function apply(ctx, rawConfig) {
         memesToneDegree: cfg.memesToneDegree,
         recallCueOnly: cfg.recallCueOnly,
         autoCapture: cfg.autoCapture,
+        chatlog: cfg.chatlog,
+        chatlogMode: cfg.chatlogMode,
+        chatlogGroups: Array.isArray(cfg.chatlogGroups) ? cfg.chatlogGroups : String(cfg.chatlogGroups || '').split(/[\n,，]/).map((s) => s.trim()).filter(Boolean),
         coreChars: cfg.coreChars,
         recallChars: cfg.recallChars,
         nudgeChars: cfg.nudgeChars,
