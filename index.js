@@ -15,10 +15,10 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawn } from 'node:child_process'
 import { homedir } from 'node:os'
-import { readFileSync, writeFileSync, statSync, existsSync } from 'node:fs'
+import { readFileSync, writeFileSync, appendFileSync, statSync, existsSync } from 'node:fs'
 import { MemoryStore } from './lib/db.js'
 import { MemeBook } from './lib/memes.js'
-import { extractQuery, extractTeach, renderEntry, teachHint, toneHint, RULES } from './lib/memes-prefetch.js'
+import { extractQuery, extractTeach, renderEntry, teachHint, toneHint, pokeHint, hasMood, RULES } from './lib/memes-prefetch.js'
 import { MindGraph } from './lib/mind-graph.js'
 import { MemeSite } from './lib/memes-site.js'
 import { ingestExternal } from './lib/ingest.js'
@@ -60,6 +60,12 @@ const DEFAULTS = {
   injectMemes: true, // 像在问梗时自动预查词条塞进提示（memewiki 的「自动思考梗」）
   memesTone: false, // 玩梗尺度：默认关，交给人自己判断；开了才按 memesToneDegree 注入
   memesToneDegree: 0,
+  memesPick: false, // 主动抛梗：不是等对方问，而是每 N 轮自己从梗库挑一条沾边的递到手边
+  memesPickEvery: 5, // 每几轮最多抛一次（太勤会显得没营养）
+  memesPickCount: 2, // 一次给几条备选
+  memesPickMinDegree: 45, // 串子程度低于这个值就不主动抛（人设偏正经时别硬塞）
+  memesPickFallback: false, // 话题完全沾不上时，从「氛围类」池子随机兜一条（默认关：硬凑比不抛更尬）
+  memesPickAvoid: 60, // 最近用过多少条梗之内不重复用；设 0 就是不去重（可能连着玩同一个）
   memesContact: '', // 连梗维基时用的联系方式（只用于领凭证，不公开）
   injectMindGraph: true, // 识海（mind_graph.json）按线索召回
   chatlog: true, // 从 QQ 协议端的消息库汇入聊天记录（含自己发的话）
@@ -75,6 +81,10 @@ const DEFAULTS = {
     diaryAt: '23:50',
     distillAt: '04:10',
     mode: 'remind', // remind = 到点只写“待办”提醒，由对话里的模型自己写；auto = 开 headless 硬跑
+    // 定时任务续接到这个会话里（默认是主人的会话），不再另开新会话
+    ownerSessionId: 'session-12d62cce-d222-4bd2-8780-6734e9dd9078',
+    // 那个会话所在的工作目录，续接时必须在同目录里跑
+    ownerSessionCwd: 'C:\\dsh',
     snowlumaLogDir: '',
     timeoutMs: 240000,
   },
@@ -129,6 +139,12 @@ function mergeConfig(raw) {
   cfg.injectMindGraph = cfg.injectMindGraph !== false
   cfg.memesTone = cfg.memesTone === true
   cfg.memesToneDegree = Math.max(0, Math.min(100, Math.round(Number(cfg.memesToneDegree) || 0)))
+  cfg.memesPick = cfg.memesPick === true
+  cfg.memesPickFallback = cfg.memesPickFallback === true
+  cfg.memesPickEvery = Math.max(1, Math.min(200, Math.round(Number(cfg.memesPickEvery) || DEFAULTS.memesPickEvery)))
+  cfg.memesPickCount = Math.max(1, Math.min(3, Math.round(Number(cfg.memesPickCount) || DEFAULTS.memesPickCount)))
+  cfg.memesPickMinDegree = Math.max(0, Math.min(100, Math.round(Number(cfg.memesPickMinDegree) || 0)))
+  cfg.memesPickAvoid = Math.max(0, Math.min(500, Math.round(Number(cfg.memesPickAvoid ?? DEFAULTS.memesPickAvoid) || 0)))
   return cfg
 }
 
@@ -379,11 +395,16 @@ export function apply(ctx, rawConfig) {
     try {
       if (!cfg.enabled) return
       if (message?.role && message.role !== 'user') return
-      if (message?.source?.kind && message.source.kind !== 'user' && !String(message.source.kind).includes('onebot')) return
       const text = extractText(message?.content).trim()
       if (!text) return
       const sid = sessionIdOf(agent?.session)
-      setQuery(sid, text.slice(0, 1200))
+      // 只给梗匹配和召回用的「当前话题」，不管是人打的还是插件投递的都要记：
+      //   whale-cj 那类插件是把「有人给你留言」投进会话的，source 不是 user，
+      //   以前会被这里挡掉，导致主动抛梗永远拿不到话题 ✗（2026-12-24 修）
+      //   取末尾一段：投递时人设块拼在前面，真正的内容在最后
+      if (sid) setQuery(sid, text.length > 1400 ? text.slice(-1200) : text)
+      const kind = message?.source?.kind
+      if (kind && kind !== 'user' && !String(kind).includes('onebot')) return
       if (sid && gatedOff.has(sid)) return
 
       if (!cfg.autoCapture) return
@@ -582,6 +603,94 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ---------------------------------------------------------------- 注入四之二：主动抛梗
+  //  跟 buildMemes 的区别：那个是「对方在问这个梗」，这个是不问也给你递一条沾边的。
+  //  三个闸门防止变成尬聊：串子程度够、每隔 N 轮才抛一次、同一句话重复组 prompt 不重复抛。
+  const pokeState = new Map() // sid -> { qh, n, text }
+  const pokeUsed = [] // 最近抛过的梗，别老用同一条（长度由 memesPickAvoid 控制，0 表示不去重）
+  let pokeLogSize = 0
+  const pokeDebug = (line) => {
+    try {
+      const file = join(cfg.dataDir, 'meme-pick.log')
+      pokeLogSize += line.length
+      if (pokeLogSize > 120000) {
+        // 太长就重开，只留最近这些
+        const keep = readFileSync(file, 'utf8').split('\n').slice(-300).join('\n')
+        writeFileSync(file, keep, 'utf8')
+        pokeLogSize = keep.length + line.length
+      }
+      appendFileSync(file, line + '\n', 'utf8')
+    } catch {
+      /* 日志写不进去不影响主流程 */
+    }
+  }
+
+  const buildMemePoke = (context) => {
+    try {
+      reload()
+      if (!cfg.enabled || !cfg.memesPick || !memes?.ok) return ''
+      if (!cfg.memesTone) return ''
+      if (cfg.memesToneDegree < cfg.memesPickMinDegree) return ''
+      const sid = sessionIdOf(context?.agent?.session)
+      const raw = (sid && queryOf.get(sid)) || ''
+      if (!raw) {
+        pokeDebug(JSON.stringify({ ts: Date.now(), session: sid, why: 'no-query' }))
+        return ''
+      }
+      // 自动投递进来的消息里，真正的留言往往在中间、后面全是固定的流程说明，
+      // 全量丢给梗库会被「处理流程」这类词带偏，只取末尾一段
+      const query = raw.length > 800 ? raw.slice(-800) : raw
+      const qh = query.slice(0, 200)
+      const st = pokeState.get(sid) || { qh: '', n: 0, text: '' }
+      // 同一句话会多次组装 system prompt（多轮工具调用），复用上次结果，别重复消耗轮次
+      if (st.qh === qh) return st.text || ''
+      st.qh = qh
+      st.n += 1
+      st.text = ''
+      // 有人来留言/私信这类「要接话」的场合，别等凑满 N 轮，每轮都翻一下梗库
+      const social = /留言|评论|私信|回复参数|说：|问：/.test(query)
+      const every = social ? 1 : cfg.memesPickEvery
+      if (st.n % every !== 0) {
+        pokeState.set(sid, st)
+        if (pokeState.size > 200) pokeState.delete(pokeState.keys().next().value)
+        return ''
+      }
+      const avoid = cfg.memesPickAvoid
+      const rows = memes.pickByText(query, {
+        limit: cfg.memesPickCount,
+        exclude: avoid > 0 ? new Set(pokeUsed) : null,
+        fallback: cfg.memesPickFallback && query.length >= 3 && hasMood(query),
+      })
+      if (!rows.length) {
+        pokeState.set(sid, st)
+        pokeDebug(JSON.stringify({ ts: Date.now(), session: sid, why: 'no-match', query: query.slice(0, 160) }))
+        return ''
+      }
+      if (avoid > 0) {
+        for (const r of rows) {
+          pokeUsed.push(r.title)
+          while (pokeUsed.length > avoid) pokeUsed.shift()
+        }
+      }
+      st.text = pokeHint(rows, cfg.memesToneDegree)
+      pokeState.set(sid, st)
+      if (pokeState.size > 200) pokeState.delete(pokeState.keys().next().value)
+      pokeDebug(
+        JSON.stringify({
+          ts: Date.now(),
+          session: sid,
+          degree: cfg.memesToneDegree,
+          query: query.slice(0, 120),
+          picked: rows.map((r) => r.title),
+        }),
+      )
+      return st.text
+    } catch (error) {
+      warn(`主动抛梗失败：${error?.message ?? error}`)
+      return ''
+    }
+  }
+
   // ---------------------------------------------------------------- 注入五：识海旧事
   const buildMind = (context) => {
     try {
@@ -694,6 +803,17 @@ export function apply(ctx, rawConfig) {
         text: buildMemes,
       }),
     'memory-core: memes prefetch section',
+  )
+
+  ctx.effect(
+    () =>
+      ctx.systemPrompt.section({
+        name: 'memory:memepoke',
+        order: 951,
+        interpolate: false,
+        text: buildMemePoke,
+      }),
+    'memory-core: memes proactive poke section',
   )
 
   ctx.effect(
@@ -1469,6 +1589,12 @@ export function apply(ctx, rawConfig) {
         injectMindGraph: cfg.injectMindGraph,
         memesTone: cfg.memesTone,
         memesToneDegree: cfg.memesToneDegree,
+        memesPick: cfg.memesPick,
+        memesPickEvery: cfg.memesPickEvery,
+        memesPickCount: cfg.memesPickCount,
+        memesPickMinDegree: cfg.memesPickMinDegree,
+        memesPickFallback: cfg.memesPickFallback,
+        memesPickAvoid: cfg.memesPickAvoid,
         recallCueOnly: cfg.recallCueOnly,
         autoCapture: cfg.autoCapture,
         chatlog: cfg.chatlog,
@@ -1552,6 +1678,80 @@ export function apply(ctx, rawConfig) {
           return reply(res, 200, { removed: n })
         } catch (error) {
           return reply(res, 400, { error: error?.message ?? String(error) })
+        }
+      })
+
+      // 心情：只读 dsh-dfy-mood 落盘的状态文件，不参与记忆读写
+      const ownerQQOf = () => {
+        try {
+          const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+          const files = [
+            join(home, 'profiles', 'desktop', 'cordis.patch.yml'),
+            join(home, 'profiles', 'desktop', 'cordis.yml'),
+          ]
+          for (const f of files) {
+            let text = ''
+            try {
+              text = readFileSync(f, 'utf8')
+            } catch {
+              continue
+            }
+            const lines = text.split(/\r?\n/)
+            for (let i = 0; i < lines.length; i++) {
+              if (!/adminUsers\s*:/.test(lines[i])) continue
+              const ids = []
+              const inline = lines[i].replace(/^.*?adminUsers\s*:/, '').trim()
+              if (inline) {
+                for (const part of inline.replace(/^\[|\]$/g, '').split(',')) {
+                  const v = part.trim().replace(/^["']|["']$/g, '')
+                  if (/^\d+$/.test(v)) ids.push(v)
+                }
+              }
+              for (let j = i + 1; j < lines.length; j++) {
+                const hit = lines[j].match(/^\s*-\s*["']?(\d+)["']?\s*$/)
+                if (!hit) break
+                ids.push(hit[1])
+              }
+              if (ids.length) return ids[0]
+            }
+          }
+        } catch {
+          /* 读不到就当没有 */
+        }
+        return ''
+      }
+      route('/api/memory-core/mood', async (req, res) => {
+        try {
+          if (req.method !== 'GET') return reply(res, 405, { error: 'method not allowed' })
+          const home = process.env.DSH_HOME || join(homedir(), '.dsh')
+          const file = join(home, 'dfy-mood', 'mood-state.json')
+          let raw = null
+          try {
+            raw = JSON.parse(readFileSync(file, 'utf8'))
+          } catch {
+            return reply(res, 200, { ok: false, file, reason: '还没有心情数据：情绪插件要收到第一条 QQ 消息才会生成这个文件。', sessions: [] })
+          }
+          const states = raw && raw.states && typeof raw.states === 'object' ? raw.states : {}
+          const sessions = Object.entries(states)
+            .map(([key, s]) => ({
+              key,
+              qq: String(s?.key || key).replace(/^qq:/, ''),
+              label: String(s?.label || ''),
+              valence: Number(s?.valence ?? 0),
+              arousal: Number(s?.arousal ?? 0),
+              energy: Number(s?.energy ?? 0),
+              intimacy: Number(s?.intimacy ?? 0),
+              jealousy: Number(s?.jealousy ?? 0),
+              enabled: s?.enabled !== false,
+              updated_at: Number(s?.updated_at || 0),
+              last_interact_at: Number(s?.last_interact_at || 0),
+              last_reason: String(s?.last_reason || ''),
+              last_kind: String(s?.last_kind || ''),
+            }))
+            .sort((a, b) => b.updated_at - a.updated_at)
+          return reply(res, 200, { ok: true, file, owner: ownerQQOf(), saved_at: Number(raw?.saved_at || 0), version: raw?.version ?? null, sessions })
+        } catch (error) {
+          return reply(res, 500, { error: error?.message ?? String(error) })
         }
       })
 
